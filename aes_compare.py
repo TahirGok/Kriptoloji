@@ -7,6 +7,17 @@ from cryptography.hazmat.primitives import padding
 import aes_manual
 
 
+def ortalama_sure_ms(fonksiyon, tekrar):
+    """fonksiyon'u önce bir kez ısınma için çalıştırır, sonra tekrar kez
+    çalıştırıp tek çalışmanın ortalama süresini ms cinsinden döner.
+    Isınma turu, kütüphanenin ilk çağrıdaki başlatma maliyetini ölçümden çıkarır."""
+    fonksiyon()
+    t0 = time.perf_counter()
+    for _ in range(tekrar):
+        fonksiyon()
+    return (time.perf_counter() - t0) * 1000 / tekrar
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Manuel AES ile kütüphane AES'ini karşılaştırır.",
@@ -32,6 +43,12 @@ def main():
         "--iv",
         help="CBC için 32 karakterlik hex IV (verilmezse rastgele üretilir)",
     )
+    parser.add_argument(
+        "--tekrar",
+        type=int,
+        default=1000,
+        help="Süre ölçümü için tekrar sayısı (varsayılan: 1000)",
+    )
     args = parser.parse_args()
     data = args.text.encode("utf-8")
     if args.mode == "ecb" and len(data) != 16:
@@ -39,6 +56,8 @@ def main():
     key = args.key.encode("utf-8")
     if len(key) != 16:
         parser.error(f"Anahtar UTF-8 olarak tam 16 bayt olmalı; girilen: {len(key)} bayt.")
+    if args.tekrar < 1:
+        parser.error("--tekrar en az 1 olmalıdır.")
     if args.mode == "ecb" and args.iv:
         parser.error("--iv yalnızca CBC modunda kullanılabilir.")
 
@@ -60,19 +79,20 @@ def main():
         library_input = data
 
     # 1. Manuel Kod İle Şifreleme
-    t0 = time.perf_counter()
-    if args.mode == "cbc":
-        manual_cipher = aes_manual.encrypt_cbc(data, r_keys, iv)
-    else:
-        manual_cipher = aes_manual.encrypt_block(data, r_keys)
-    t_manual = (time.perf_counter() - t0) * 1000
+    def manuel_sifrele():
+        if args.mode == "cbc":
+            return aes_manual.encrypt_cbc(data, r_keys, iv)
+        return aes_manual.encrypt_block(data, r_keys)
 
     # 2. Kütüphaneli Kod İle Şifreleme
-    t0 = time.perf_counter()
-    cipher = Cipher(algorithms.AES(key), mode)
-    encryptor = cipher.encryptor()
-    lib_cipher = encryptor.update(library_input) + encryptor.finalize()
-    t_lib = (time.perf_counter() - t0) * 1000
+    def kutuphane_sifrele():
+        encryptor = Cipher(algorithms.AES(key), mode).encryptor()
+        return encryptor.update(library_input) + encryptor.finalize()
+
+    manual_cipher = manuel_sifrele()
+    lib_cipher = kutuphane_sifrele()
+    t_manual = ortalama_sure_ms(manuel_sifrele, args.tekrar)
+    t_lib = ortalama_sure_ms(kutuphane_sifrele, args.tekrar)
 
     # 3. Manuel Deşifreleme Testi
     if args.mode == "cbc":
@@ -100,6 +120,7 @@ def main():
     print(f"Deşifre Başarılı?: {decrypted_data == data}")
     print(f"Kütüphane Deşifre Başarılı?: {lib_decrypted_data == data}")
     print("-" * 60)
+    print(f"Süre ölçümü: 1 ısınma + {args.tekrar} tekrarın ortalaması")
     print(f"Manuel Şifreleme Süresi    : {t_manual:.4f} ms")
     print(f"Kütüphane Şifreleme Süresi : {t_lib:.4f} ms")
     print("=" * 60)
