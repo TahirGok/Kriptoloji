@@ -1,7 +1,8 @@
 # client_gui.py
 """İstemci için Tkinter arayüzü.
 
-Ağ katmanı istemci_cekirdek.py'dedir (IstemciBaglantisi). Arayüz bağlantıyı
+Metin mesajlaşması ve PDF gönderme/alma yapılır; gelen PDF'ler "Gelen Dosyalar"
+butonuyla açılan klasöre kaydedilir. Ağ katmanı istemci_cekirdek.py'dedir (IstemciBaglantisi). Arayüz bağlantıyı
 ayrı bir iş parçacığında kurar; gelen mesajlar dinleme iş parçacığından bir
 kuyruğa konur ve ana iş parçacığı kuyruğu düzenli aralıklarla boşaltır.
 (tkinter bileşenlerine yalnızca ana iş parçacığından dokunulur.)
@@ -11,20 +12,22 @@ kuyruğa konur ve ana iş parçacığı kuyruğu düzenli aralıklarla boşaltı
 import ipaddress
 import os
 import queue
+import subprocess
+import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from datetime import datetime
 
 from istemci_cekirdek import ANAHTAR_YONTEMLERI as CEKIRDEK_YONTEMLERI
-from istemci_cekirdek import AES_MODULLERI, BaglantiHatasi, IstemciBaglantisi
-from protokol import MAX_VERI
+from istemci_cekirdek import AES_MODULLERI, GELEN_KLASOR, BaglantiHatasi, IstemciBaglantisi, pdf_dogrula
 
 VARSAYILAN_IP = "127.0.0.1"
 VARSAYILAN_PORT = 65432
 KUYRUK_ARALIGI_MS = 100  # gelen olay kuyruğunun kontrol edilme sıklığı
-PDF_IMZASI = b"%PDF-"  # Her geçerli PDF dosyası bu 5 baytla başlar
+MANUEL_AES_UYARI_BOYUTU = 256 * 1024  # bundan büyük PDF'lerde manuel AES'in yavaş olacağı hatırlatılır
 
 # Mesaj türü -> mesaj alanındaki görünüm
 MESAJ_STILLERI = {
@@ -50,8 +53,8 @@ class IstemciArayuzu(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Güvenli Haberleşme - İstemci")
-        self.geometry("760x560")
-        self.minsize(640, 440)
+        self.geometry("860x580")
+        self.minsize(740, 460)
 
         self.ip = tk.StringVar(value=VARSAYILAN_IP)
         self.port = tk.StringVar(value=str(VARSAYILAN_PORT))
@@ -65,11 +68,15 @@ class IstemciArayuzu(tk.Tk):
         self.olaylar = queue.Queue()
         self.baglanti = IstemciBaglantisi(lambda tur, metin: self.olaylar.put((tur, metin)))
         self.bagli_gorunuyor = False
+        self.dosya_gonderiliyor = False
+        self.ilerleme = tk.DoubleVar(value=0)
+        self.ilerleme_metni = tk.StringVar(value="")
 
         self._baglanti_paneli()
         self._mesaj_alani()
         self._gonderme_paneli()
         ttk.Label(self, textvariable=self.durum, anchor="w", relief="sunken").pack(fill="x", side="bottom")
+        self._ilerleme_paneli()
 
         self.protocol("WM_DELETE_WINDOW", self.kapat)
         self.after(KUYRUK_ARALIGI_MS, self._kuyrugu_bosalt)
@@ -121,9 +128,19 @@ class IstemciArayuzu(tk.Tk):
         giris.pack(side="left", fill="x", expand=True)
         giris.bind("<Return>", lambda _olay: self.gonder())
         ttk.Button(panel, text="Gönder", command=self.gonder).pack(side="left", padx=(6, 0))
-        ttk.Button(panel, text="PDF Seç", command=self.pdf_sec).pack(side="left", padx=(6, 0))
+        self.pdf_butonu = ttk.Button(panel, text="PDF Gönder", command=self.pdf_sec)
+        self.pdf_butonu.pack(side="left", padx=(6, 0))
+        ttk.Button(panel, text="Gelen Dosyalar", command=self.gelen_klasoru_ac).pack(side="left", padx=(6, 0))
         ttk.Button(panel, text="Temizle", command=self.temizle).pack(side="left", padx=(6, 0))
         ttk.Button(panel, text="Kaydet", command=self.kaydet).pack(side="left", padx=(6, 0))
+
+    def _ilerleme_paneli(self):
+        """PDF gönderilirken görünen ilerleme çubuğu (boştayken gizlidir)."""
+        self.ilerleme_cercevesi = ttk.Frame(self, padding=(8, 0, 8, 4))
+        ttk.Progressbar(self.ilerleme_cercevesi, variable=self.ilerleme, maximum=100).pack(
+            side="left", fill="x", expand=True)
+        ttk.Label(self.ilerleme_cercevesi, textvariable=self.ilerleme_metni, width=26).pack(
+            side="left", padx=(8, 0))
 
     # ---------------- Olaylar ----------------
     def _mod_degisti(self):
@@ -245,6 +262,18 @@ class IstemciArayuzu(tk.Tk):
                 elif tur == "_baglanamadi":
                     self.mesaj_ekle(f"[Hata] {veri}", "hata")
                     self._bagli_degil_durumuna_gec("Bağlanılamadı")
+                elif tur == "_ilerleme":
+                    gonderilen, toplam = veri
+                    self.ilerleme.set(gonderilen * 100 / toplam)
+                    self.ilerleme_metni.set(f"%{gonderilen * 100 // toplam}  ({gonderilen // 1024} / {toplam // 1024} KB)")
+                elif tur == "_dosya_bitti":
+                    ad, boyut, sure = veri
+                    self._dosya_gonderimi_bitti()
+                    self.mesaj_ekle(f"[Ben] PDF gönderildi: {ad} ({boyut / 1024:.1f} KB, {sure:.2f} s). "
+                                    "Sunucunun onayı bekleniyor.", "ben")
+                elif tur == "_dosya_hatasi":
+                    self._dosya_gonderimi_bitti()
+                    self.mesaj_ekle(f"[Hata] PDF gönderilemedi: {veri}", "hata")
                 else:
                     self.mesaj_ekle(ON_EKLER.get(tur, "") + veri, tur)
         except queue.Empty:
@@ -264,6 +293,11 @@ class IstemciArayuzu(tk.Tk):
         if not self.bagli_gorunuyor:
             self.mesaj_ekle("[Hata] Mesaj göndermek için önce sunucuya bağlanın.", "hata")
             return
+        if self.dosya_gonderiliyor:
+            # Çekirdek, çerçeveler karışmasın diye dosya bitene kadar gönderimi kilitler;
+            # burada beklemek pencereyi dondururdu.
+            self.mesaj_ekle("[Hata] PDF gönderimi sürüyor, bitince tekrar deneyin.", "hata")
+            return
         try:
             self.baglanti.metin_gonder(metin)
         except BaglantiHatasi as hata:
@@ -274,30 +308,69 @@ class IstemciArayuzu(tk.Tk):
         self.mesaj.set("")
 
     def pdf_sec(self):
+        """PDF seçtirir, doğrular ve arka planda parça parça gönderir."""
+        if not self.bagli_gorunuyor:
+            self.mesaj_ekle("[Hata] PDF göndermek için önce sunucuya bağlanın.", "hata")
+            return
+        if self.dosya_gonderiliyor:
+            return
         yol = filedialog.askopenfilename(title="Gönderilecek PDF'i seçin",
                                          filetypes=[("PDF dosyaları", "*.pdf")])
         if not yol:
             return
-        hata = self.pdf_dogrula(yol)
+        hata = pdf_dogrula(yol)
         if hata:
             self.mesaj_ekle(f"[Hata] {os.path.basename(yol)}: {hata}", "hata")
             return
-        boyut_kb = os.path.getsize(yol) / 1024
-        self.mesaj_ekle(f"[Ben] PDF seçildi: {os.path.basename(yol)} ({boyut_kb:.1f} KB)", "ben")
 
-    @staticmethod
-    def pdf_dogrula(yol):
-        """Dosya gönderilebilir bir PDF ise None, değilse hatanın açıklamasını döner."""
+        self.dosya_gonderiliyor = True
+        self.pdf_butonu.configure(state="disabled")
+        self.ilerleme.set(0)
+        self.ilerleme_metni.set("%0")
+        self.ilerleme_cercevesi.pack(fill="x", side="bottom")
         boyut = os.path.getsize(yol)
-        if boyut == 0:
-            return "Dosya boş."
-        # Şifreleme IV ve dolgu ekler; çerçeve sınırını aşmamak için 64 bayt pay bırakılır
-        if boyut > MAX_VERI - 64:
-            return f"Dosya çok büyük ({boyut / 1024 / 1024:.1f} MB). Sınır: {MAX_VERI // 1024 // 1024} MB."
-        with open(yol, "rb") as dosya:
-            if dosya.read(len(PDF_IMZASI)) != PDF_IMZASI:
-                return "Dosya PDF değil (uzantısı .pdf olsa bile içeriği PDF imzasıyla başlamıyor)."
-        return None
+        self.mesaj_ekle(f"[Ben] PDF gönderiliyor: {os.path.basename(yol)} ({boyut / 1024:.1f} KB)", "ben")
+        manuel_aes = self.mod.get() == "guvenli" and AES_UYGULAMALARI[self.aes_turu.get()] == "sifreleme_manuel"
+        if manuel_aes and boyut > MANUEL_AES_UYARI_BOYUTU:
+            self.mesaj_ekle("[Sistem] Manuel AES saf Python olduğu için büyük dosyalarda gönderim uzun sürebilir.")
+        # Gönderim (özellikle manuel AES ile) uzun sürebilir: pencere donmasın diye ayrı iş parçacığında
+        threading.Thread(target=self._pdf_gonder_arka_planda, args=(yol,), daemon=True).start()
+
+    def _pdf_gonder_arka_planda(self, yol):
+        son_yuzde = [-1]
+
+        def ilerleme(gonderilen, toplam):
+            # Her parçada değil, yüzde değiştikçe haber ver (kuyruğu gereksiz doldurmamak için)
+            yuzde = gonderilen * 100 // toplam
+            if yuzde != son_yuzde[0]:
+                son_yuzde[0] = yuzde
+                self.olaylar.put(("_ilerleme", (gonderilen, toplam)))
+
+        baslangic = time.perf_counter()
+        try:
+            self.baglanti.dosya_gonder(yol, ilerleme)
+            sure = time.perf_counter() - baslangic
+            self.olaylar.put(("_dosya_bitti", (os.path.basename(yol), os.path.getsize(yol), sure)))
+        except (ValueError, BaglantiHatasi, OSError) as hata:
+            self.olaylar.put(("_dosya_hatasi", str(hata)))
+
+    def _dosya_gonderimi_bitti(self):
+        self.dosya_gonderiliyor = False
+        self.pdf_butonu.configure(state="normal")
+        self.ilerleme_cercevesi.pack_forget()
+
+    def gelen_klasoru_ac(self):
+        """Diğer istemcilerden gelen PDF'lerin kaydedildiği klasörü dosya gezgininde açar."""
+        os.makedirs(GELEN_KLASOR, exist_ok=True)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(GELEN_KLASOR)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", GELEN_KLASOR])
+            else:
+                subprocess.Popen(["xdg-open", GELEN_KLASOR])
+        except OSError as hata:
+            self.mesaj_ekle(f"[Hata] Klasör açılamadı ({hata}). Yol: {GELEN_KLASOR}", "hata")
 
     def temizle(self):
         self.mesajlar.configure(state="normal")
