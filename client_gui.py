@@ -1,25 +1,29 @@
 # client_gui.py
 """İstemci için Tkinter arayüzü.
 
-Bu sürümde bağlantı ayarları, renkli ve zaman damgalı mesaj alanı, metin
-gönderme, PDF seçme (doğrulamalı), sohbeti temizleme ve kaydetme var.
-Ağ bağlantısı (soket, el sıkışma, AES) sonraki adımda baglan() ve gonder()
-fonksiyonlarına eklenecek.
+Ağ katmanı istemci_cekirdek.py'dedir (IstemciBaglantisi). Arayüz bağlantıyı
+ayrı bir iş parçacığında kurar; gelen mesajlar dinleme iş parçacığından bir
+kuyruğa konur ve ana iş parçacığı kuyruğu düzenli aralıklarla boşaltır.
+(tkinter bileşenlerine yalnızca ana iş parçacığından dokunulur.)
 
 Çalıştırma:  python client_gui.py
 """
-import importlib
 import ipaddress
 import os
+import queue
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from datetime import datetime
 
+from istemci_cekirdek import ANAHTAR_YONTEMLERI as CEKIRDEK_YONTEMLERI
+from istemci_cekirdek import AES_MODULLERI, BaglantiHatasi, IstemciBaglantisi
 from protokol import MAX_VERI
 
 VARSAYILAN_IP = "127.0.0.1"
 VARSAYILAN_PORT = 65432
+KUYRUK_ARALIGI_MS = 100  # gelen olay kuyruğunun kontrol edilme sıklığı
 PDF_IMZASI = b"%PDF-"  # Her geçerli PDF dosyası bu 5 baytla başlar
 
 # Mesaj türü -> mesaj alanındaki görünüm
@@ -30,20 +34,16 @@ MESAJ_STILLERI = {
     "hata": {"foreground": "#c0392b"},
 }
 
-# Arayüzde görünen ad -> sunucuya gönderilecek seçim baytı (client.py ile aynı tuşlar)
-ANAHTAR_YONTEMLERI = {
-    "RSA-2048": "1",
-    "ECC (ECDH)": "2",
-    "DH-2048": "3",
-    "Kyber (ML-KEM-768)": "4",
-}
+# Arayüzde görünen ad -> sunucuya gönderilecek seçim tuşu.
+# Yalnızca el sıkışması çekirdekte yazılmış yöntemler listelenir; Kyber eklenince kendiliğinden görünür.
+ANAHTAR_YONTEMLERI = {ad: tus for tus, (ad, el_sikisma) in CEKIRDEK_YONTEMLERI.items() if el_sikisma}
 
 # Arayüzde görünen ad -> AES fonksiyonlarını sağlayan modül adı.
 # İki modül de aynı paket biçimini (IV + şifreli veri) kullandığı için birbiriyle uyumludur.
-AES_UYGULAMALARI = {
-    "Kütüphaneli AES": "sifreleme",
-    "Manuel AES": "sifreleme_manuel",
-}
+AES_UYGULAMALARI = {ad: modul for modul, ad in AES_MODULLERI.items()}
+
+# Çekirdekten gelen olay türü -> mesaj alanındaki ön ek
+ON_EKLER = {"sistem": "[Sistem] ", "gelen": "", "hata": "[Hata] "}
 
 
 class IstemciArayuzu(tk.Tk):
@@ -56,15 +56,23 @@ class IstemciArayuzu(tk.Tk):
         self.ip = tk.StringVar(value=VARSAYILAN_IP)
         self.port = tk.StringVar(value=str(VARSAYILAN_PORT))
         self.mod = tk.StringVar(value="guvenli")
-        self.yontem = tk.StringVar(value="RSA-2048")
-        self.aes_turu = tk.StringVar(value="Kütüphaneli AES")
+        self.yontem = tk.StringVar(value=next(iter(ANAHTAR_YONTEMLERI)))
+        self.aes_turu = tk.StringVar(value=next(iter(AES_UYGULAMALARI)))
         self.mesaj = tk.StringVar()
         self.durum = tk.StringVar(value="Bağlı değil")
+
+        # Dinleme iş parçacığından gelen olaylar burada birikir, _kuyrugu_bosalt() işler
+        self.olaylar = queue.Queue()
+        self.baglanti = IstemciBaglantisi(lambda tur, metin: self.olaylar.put((tur, metin)))
+        self.bagli_gorunuyor = False
 
         self._baglanti_paneli()
         self._mesaj_alani()
         self._gonderme_paneli()
         ttk.Label(self, textvariable=self.durum, anchor="w", relief="sunken").pack(fill="x", side="bottom")
+
+        self.protocol("WM_DELETE_WINDOW", self.kapat)
+        self.after(KUYRUK_ARALIGI_MS, self._kuyrugu_bosalt)
 
     # ---------------- Arayüz parçaları ----------------
     def _baglanti_paneli(self):
@@ -72,14 +80,17 @@ class IstemciArayuzu(tk.Tk):
         panel.pack(fill="x", padx=8, pady=(8, 4))
 
         ttk.Label(panel, text="Sunucu IP:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(panel, textvariable=self.ip, width=16).grid(row=0, column=1, padx=4)
+        self.ip_kutusu = ttk.Entry(panel, textvariable=self.ip, width=16)
+        self.ip_kutusu.grid(row=0, column=1, padx=4)
         ttk.Label(panel, text="Port:").grid(row=0, column=2, sticky="w")
-        ttk.Entry(panel, textvariable=self.port, width=7).grid(row=0, column=3, padx=4)
+        self.port_kutusu = ttk.Entry(panel, textvariable=self.port, width=7)
+        self.port_kutusu.grid(row=0, column=3, padx=4)
 
-        ttk.Radiobutton(panel, text="Güvenli mod", variable=self.mod, value="guvenli",
-                        command=self._mod_degisti).grid(row=1, column=0, sticky="w", pady=(6, 0))
-        ttk.Radiobutton(panel, text="Güvensiz mod", variable=self.mod, value="guvensiz",
-                        command=self._mod_degisti).grid(row=1, column=1, sticky="w", pady=(6, 0))
+        self.mod_dugmeleri = []
+        for sutun, (metin, deger) in enumerate((("Güvenli mod", "guvenli"), ("Güvensiz mod", "guvensiz"))):
+            dugme = ttk.Radiobutton(panel, text=metin, variable=self.mod, value=deger, command=self._mod_degisti)
+            dugme.grid(row=1, column=sutun, sticky="w", pady=(6, 0))
+            self.mod_dugmeleri.append(dugme)
 
         ttk.Label(panel, text="Anahtar yöntemi:").grid(row=2, column=0, sticky="w", pady=(6, 0))
         self.yontem_kutusu = ttk.Combobox(panel, textvariable=self.yontem, state="readonly",
@@ -122,11 +133,17 @@ class IstemciArayuzu(tk.Tk):
         for dugme in self.aes_dugmeleri:
             dugme.configure(state="normal" if guvenli else "disabled")
 
-    def aes_fonksiyonlari(self):
-        """Seçilen AES uygulamasının (aes_sifrele, aes_coz) fonksiyonlarını döner.
-        Modül, yalnızca seçildiği anda yüklenir."""
-        modul = importlib.import_module(AES_UYGULAMALARI[self.aes_turu.get()])
-        return modul.aes_sifrele, modul.aes_coz
+    def _ayarlari_kilitle(self, kilitli):
+        """Bağlıyken ya da bağlanırken bağlantı ayarları değiştirilemez."""
+        durum = "disabled" if kilitli else "normal"
+        for bilesen in (self.ip_kutusu, self.port_kutusu, *self.mod_dugmeleri):
+            bilesen.configure(state=durum)
+        if kilitli:
+            self.yontem_kutusu.configure(state="disabled")
+            for dugme in self.aes_dugmeleri:
+                dugme.configure(state="disabled")
+        else:
+            self._mod_degisti()
 
     def mesaj_ekle(self, metin, tur="sistem"):
         """Mesaj alanının sonuna saatli ve türüne göre renkli bir satır ekler.
@@ -147,7 +164,13 @@ class IstemciArayuzu(tk.Tk):
         except ValueError:
             return False
 
+    # ---------------- Bağlantı ----------------
     def baglan(self):
+        """Bağlı değilken bağlanır, bağlıyken bağlantıyı keser (buton ikisini de yapar)."""
+        if self.bagli_gorunuyor:
+            self.baglantiyi_kes()
+            return
+
         ip = self.ip.get().strip()
         if not self._adres_gecerli_mi(ip):
             messagebox.showerror("Hata", f"Geçersiz IP adresi: {ip!r}\nÖrnek: 192.168.1.20")
@@ -159,16 +182,93 @@ class IstemciArayuzu(tk.Tk):
         except ValueError:
             messagebox.showerror("Hata", "Port 1-65535 arasında bir sayı olmalı.")
             return
-        if self.mod.get() == "guvenli":
-            ayar = f"güvenli mod, {self.yontem.get()}, {self.aes_turu.get()}"
-        else:
-            ayar = "güvensiz mod"
-        self.mesaj_ekle(f"[Sistem] {ip}:{port} adresine {ayar} ile bağlanılacak.")
-        self.mesaj_ekle("[Sistem] Ağ bağlantısı henüz eklenmedi (sonraki adım).")
 
+        guvenli = self.mod.get() == "guvenli"
+        ayarlar = {
+            "ip": ip,
+            "port": port,
+            "guvenli": guvenli,
+            "yontem": ANAHTAR_YONTEMLERI[self.yontem.get()],
+            "aes_modulu": AES_UYGULAMALARI[self.aes_turu.get()],
+        }
+        self._ayarlari_kilitle(True)
+        self.baglan_butonu.configure(state="disabled")
+        self.durum.set(f"{ip}:{port} adresine bağlanılıyor...")
+        if guvenli and self.yontem.get().startswith("DH"):
+            self.mesaj_ekle("[Sistem] DH el sıkışması sunucu parametreleri hazır değilse birkaç saniye sürebilir.")
+        # El sıkışma (özellikle DH) uzun sürebilir: arayüz donmasın diye ayrı iş parçacığında yapılır
+        threading.Thread(target=self._baglan_arka_planda, args=(ayarlar,), daemon=True).start()
+
+    def _baglan_arka_planda(self, ayarlar):
+        try:
+            self.baglanti.baglan(**ayarlar)
+            self.olaylar.put(("_baglandi", ayarlar))
+        except BaglantiHatasi as hata:
+            self.olaylar.put(("_baglanamadi", str(hata)))
+
+    def _bagli_durumuna_gec(self, ayarlar):
+        self.bagli_gorunuyor = True
+        self.baglan_butonu.configure(text="Bağlantıyı Kes", state="normal")
+        if ayarlar["guvenli"]:
+            ozet = f"Güvenli mod | {self.yontem.get()} | {self.aes_turu.get()}"
+        else:
+            ozet = "GÜVENSİZ mod (şifresiz)"
+        self.durum.set(f"Bağlı: {ayarlar['ip']}:{ayarlar['port']} | {ozet}")
+
+    def _bagli_degil_durumuna_gec(self, durum_metni="Bağlı değil"):
+        self.bagli_gorunuyor = False
+        self.baglan_butonu.configure(text="Bağlan", state="normal")
+        self._ayarlari_kilitle(False)
+        self.durum.set(durum_metni)
+
+    def baglantiyi_kes(self):
+        self._olaylari_isle()   # kesmeden önce gelmiş ama henüz gösterilmemiş mesajlar sırayla yazılsın
+        self.baglanti.kapat()
+        self.mesaj_ekle("[Sistem] Bağlantı kesildi.")
+        self._bagli_degil_durumuna_gec()
+
+    def _kuyrugu_bosalt(self):
+        """Kuyruğu düzenli aralıklarla kontrol eder (kendini KUYRUK_ARALIGI_MS sonra yeniden planlar)."""
+        self._olaylari_isle()
+        # Sunucu bağlantıyı kendisi kapattıysa arayüzü de bağlı değil durumuna getir
+        if self.bagli_gorunuyor and not self.baglanti.bagli:
+            self._bagli_degil_durumuna_gec("Bağlantı koptu")
+        self.after(KUYRUK_ARALIGI_MS, self._kuyrugu_bosalt)
+
+    def _olaylari_isle(self):
+        """Dinleme iş parçacığının kuyruğa koyduğu olayları ana iş parçacığında işler."""
+        try:
+            while True:
+                tur, veri = self.olaylar.get_nowait()
+                if tur == "_baglandi":
+                    self._bagli_durumuna_gec(veri)
+                elif tur == "_baglanamadi":
+                    self.mesaj_ekle(f"[Hata] {veri}", "hata")
+                    self._bagli_degil_durumuna_gec("Bağlanılamadı")
+                else:
+                    self.mesaj_ekle(ON_EKLER.get(tur, "") + veri, tur)
+        except queue.Empty:
+            pass
+
+    def kapat(self):
+        """Pencere kapatılırken soketi de düzgünce kapatır."""
+        if self.baglanti.bagli:
+            self.baglanti.kapat()
+        self.destroy()
+
+    # ---------------- Gönderme ----------------
     def gonder(self):
         metin = self.mesaj.get().strip()
         if not metin:
+            return
+        if not self.bagli_gorunuyor:
+            self.mesaj_ekle("[Hata] Mesaj göndermek için önce sunucuya bağlanın.", "hata")
+            return
+        try:
+            self.baglanti.metin_gonder(metin)
+        except BaglantiHatasi as hata:
+            self.mesaj_ekle(f"[Hata] {hata}", "hata")
+            self._bagli_degil_durumuna_gec("Bağlantı koptu")
             return
         self.mesaj_ekle(f"[Ben] {metin}", "ben")
         self.mesaj.set("")
