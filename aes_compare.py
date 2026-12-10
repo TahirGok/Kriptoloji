@@ -18,6 +18,49 @@ def ortalama_sure_ms(fonksiyon, tekrar):
     return (time.perf_counter() - t0) * 1000 / tekrar
 
 
+def hiz_testi(boyut_kb):
+    """Büyük veride (CBC + PKCS#7) şifreleme ve çözme hızını MB/s olarak karşılaştırır.
+    PDF aktarımı veriyi 16 KB'lık parçalar halinde şifrelediği için bu boyut da ölçülür."""
+    anahtar, iv = os.urandom(16), os.urandom(16)
+    round_keys = aes_manual.key_expansion(anahtar)
+
+    def kutuphane_sifrele(veri):
+        dolgulayici = padding.PKCS7(128).padder()
+        dolgulu = dolgulayici.update(veri) + dolgulayici.finalize()
+        sifreleyici = Cipher(algorithms.AES(anahtar), modes.CBC(iv)).encryptor()
+        return sifreleyici.update(dolgulu) + sifreleyici.finalize()
+
+    def kutuphane_coz(sifreli):
+        cozucu = Cipher(algorithms.AES(anahtar), modes.CBC(iv)).decryptor()
+        dolgulu = cozucu.update(sifreli) + cozucu.finalize()
+        dolgu_kaldirici = padding.PKCS7(128).unpadder()
+        return dolgu_kaldirici.update(dolgulu) + dolgu_kaldirici.finalize()
+
+    print("=" * 72)
+    print("Hız testi: AES-128-CBC, PKCS#7 (1 ısınma + tekrarların ortalaması)")
+    print("=" * 72)
+    print(f"{'Veri':>8} | {'İşlem':<9} | {'Manuel':>16} | {'Kütüphane':>18} | {'Oran':>7}")
+    print("-" * 72)
+    for kb in sorted({16, boyut_kb}):
+        veri = os.urandom(kb * 1024)
+        sifreli = aes_manual.encrypt_cbc(veri, round_keys, iv)
+        if sifreli != kutuphane_sifrele(veri) or aes_manual.decrypt_cbc(sifreli, round_keys, iv) != veri:
+            raise SystemExit("HATA: manuel ve kütüphaneli AES çıktıları uyuşmuyor!")
+        manuel_tekrar = max(1, 256 // kb)          # manuel AES yavaş: toplamda ~256 KB işlensin
+        islemler = (
+            ("Şifreleme", lambda: aes_manual.encrypt_cbc(veri, round_keys, iv), lambda: kutuphane_sifrele(veri)),
+            ("Çözme", lambda: aes_manual.decrypt_cbc(sifreli, round_keys, iv), lambda: kutuphane_coz(sifreli)),
+        )
+        for ad, manuel, kutuphane in islemler:
+            t_manuel = ortalama_sure_ms(manuel, manuel_tekrar)
+            t_kutuphane = ortalama_sure_ms(kutuphane, 200)
+            mbps = lambda ms: (kb / 1024) / (ms / 1000)
+            print(f"{kb:>5} KB | {ad:<9} | {t_manuel:>8.1f} ms {mbps(t_manuel):>5.2f} MB/s"
+                  f" | {t_kutuphane:>8.3f} ms {mbps(t_kutuphane):>6.0f} MB/s | {t_manuel / t_kutuphane:>6.0f}x")
+    print("=" * 72)
+    print("Oran: manuel AES'in kütüphaneden kaç kat yavaş olduğu.")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Manuel AES ile kütüphane AES'ini karşılaştırır.",
@@ -49,7 +92,18 @@ def main():
         default=1000,
         help="Süre ölçümü için tekrar sayısı (varsayılan: 1000)",
     )
+    parser.add_argument(
+        "--hiz-testi",
+        type=int,
+        metavar="KB",
+        help="Verilen boyutta (KB) rastgele veriyle CBC hız testi yapar, MB/s olarak raporlar",
+    )
     args = parser.parse_args()
+    if args.hiz_testi is not None:
+        if not 1 <= args.hiz_testi <= 16 * 1024:
+            parser.error("--hiz-testi 1 ile 16384 KB arasında olmalıdır.")
+        hiz_testi(args.hiz_testi)
+        return
     data = args.text.encode("utf-8")
     if args.mode == "ecb" and len(data) != 16:
         parser.error(f"ECB testi için metin UTF-8 olarak tam 16 bayt olmalı; girilen: {len(data)} bayt.")

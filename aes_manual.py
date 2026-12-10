@@ -30,6 +30,7 @@ def xtime(a):
     return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1)
 
 def gmul(a, b):
+    """GF(2^8) çarpımı (yavaş ama açık yöntem). Yalnızca aşağıdaki tabloları üretmek için kullanılır."""
     p = 0
     for _ in range(8):
         if b & 1:
@@ -37,6 +38,18 @@ def gmul(a, b):
         a = xtime(a)
         b >>= 1
     return p
+
+
+# --- Hızlandırma 1: GF(2^8) çarpım tabloları ---
+# MixColumns her blokta yüzlerce kez 2, 3 (şifreleme) ve 9, 11, 13, 14 (çözme) ile çarpar.
+# Bu çarpımların sonuçları modül yüklenirken bir kez hesaplanır; sonra gmul(3, x) yerine MUL3[x]
+# okunur. Sonuç birebir aynıdır, sadece her çarpım 8 adımlık döngü yerine tek liste erişimidir.
+MUL2 = [gmul(x, 2) for x in range(256)]
+MUL3 = [gmul(x, 3) for x in range(256)]
+MUL9 = [gmul(x, 9) for x in range(256)]
+MUL11 = [gmul(x, 11) for x in range(256)]
+MUL13 = [gmul(x, 13) for x in range(256)]
+MUL14 = [gmul(x, 14) for x in range(256)]
 
 def key_expansion(key_bytes):
     w = [list(key_bytes[i:i+4]) for i in range(0, 16, 4)]
@@ -51,66 +64,86 @@ def key_expansion(key_bytes):
         round_keys.append([[w[r*4 + c][row] for c in range(4)] for row in range(4)])
     return round_keys
 
+# --- Hızlandırma 2: düz (16 elemanlı) durum dizisi ---
+# Durum (state) 4x4 matris yerine standarttaki sütun sırasıyla 16 elemanlı tek liste olarak tutulur:
+#   indeks = satir + 4 * sutun   (girdi bloğunun bayt sırasıyla aynı)
+# Böylece blok doğrudan listeye çevrilir, her sütun ardışık 4 elemandır ve ShiftRows
+# önceden hesaplanmış bir indeks permütasyonuyla tek adımda yapılır.
+
+# ShiftRows: satır r, r kadar sola kaydırılır -> yeni[r + 4c] = eski[r + 4((c + r) mod 4)]
+SHIFT_ROWS = [r + 4 * ((c + r) % 4) for c in range(4) for r in range(4)]
+INV_SHIFT_ROWS = [r + 4 * ((c - r) % 4) for c in range(4) for r in range(4)]
+
+
+def round_keys_flat(round_keys):
+    """key_expansion'ın 4x4 [satır][sütun] round anahtarlarını düz durum sırasına çevirir."""
+    return [[rk[r][c] for c in range(4) for r in range(4)] for rk in round_keys]
+
+
 def add_round_key(state, rk):
-    for r in range(4):
-        for c in range(4):
-            state[r][c] ^= rk[r][c]
+    state[:] = [s ^ k for s, k in zip(state, rk)]
+
 
 def sub_bytes(state, inv=False):
     box = INV_S_BOX if inv else S_BOX
-    for r in range(4):
-        for c in range(4):
-            state[r][c] = box[state[r][c]]
+    state[:] = [box[b] for b in state]
+
 
 def shift_rows(state, inv=False):
-    if not inv:
-        state[1] = state[1][1:] + state[1][:1]
-        state[2] = state[2][2:] + state[2][:2]
-        state[3] = state[3][3:] + state[3][:3]
-    else:
-        state[1] = state[1][-1:] + state[1][:-1]
-        state[2] = state[2][-2:] + state[2][:-2]
-        state[3] = state[3][-3:] + state[3][:-3]
+    sira = INV_SHIFT_ROWS if inv else SHIFT_ROWS
+    state[:] = [state[i] for i in sira]
+
 
 def mix_columns(state, inv=False):
-    for c in range(4):
-        s0, s1, s2, s3 = state[0][c], state[1][c], state[2][c], state[3][c]
+    for c in range(0, 16, 4):
+        s0, s1, s2, s3 = state[c:c + 4]
         if not inv:
-            state[0][c] = gmul(2, s0) ^ gmul(3, s1) ^ s2 ^ s3
-            state[1][c] = s0 ^ gmul(2, s1) ^ gmul(3, s2) ^ s3
-            state[2][c] = s0 ^ s1 ^ gmul(2, s2) ^ gmul(3, s3)
-            state[3][c] = gmul(3, s0) ^ s1 ^ s2 ^ gmul(2, s3)
+            state[c] = MUL2[s0] ^ MUL3[s1] ^ s2 ^ s3
+            state[c + 1] = s0 ^ MUL2[s1] ^ MUL3[s2] ^ s3
+            state[c + 2] = s0 ^ s1 ^ MUL2[s2] ^ MUL3[s3]
+            state[c + 3] = MUL3[s0] ^ s1 ^ s2 ^ MUL2[s3]
         else:
-            state[0][c] = gmul(14, s0) ^ gmul(11, s1) ^ gmul(13, s2) ^ gmul(9, s3)
-            state[1][c] = gmul(9, s0) ^ gmul(14, s1) ^ gmul(11, s2) ^ gmul(13, s3)
-            state[2][c] = gmul(13, s0) ^ gmul(9, s1) ^ gmul(14, s2) ^ gmul(11, s3)
-            state[3][c] = gmul(11, s0) ^ gmul(13, s1) ^ gmul(9, s2) ^ gmul(14, s3)
+            state[c] = MUL14[s0] ^ MUL11[s1] ^ MUL13[s2] ^ MUL9[s3]
+            state[c + 1] = MUL9[s0] ^ MUL14[s1] ^ MUL11[s2] ^ MUL13[s3]
+            state[c + 2] = MUL13[s0] ^ MUL9[s1] ^ MUL14[s2] ^ MUL11[s3]
+            state[c + 3] = MUL11[s0] ^ MUL13[s1] ^ MUL9[s2] ^ MUL14[s3]
 
-def encrypt_block(block, round_keys):
-    state = [[block[r + 4*c] for c in range(4)] for r in range(4)]
-    add_round_key(state, round_keys[0])
+
+def _encrypt_block_flat(block, rk):
+    """rk: round_keys_flat çıktısı. CBC döngüsü anahtarları her blokta yeniden çevirmesin diye ayrıdır."""
+    state = list(block)
+    add_round_key(state, rk[0])
     for r in range(1, 10):
         sub_bytes(state)
         shift_rows(state)
         mix_columns(state)
-        add_round_key(state, round_keys[r])
+        add_round_key(state, rk[r])
     sub_bytes(state)
     shift_rows(state)
-    add_round_key(state, round_keys[10])
-    return bytes([state[r][c] for c in range(4) for r in range(4)])
+    add_round_key(state, rk[10])
+    return bytes(state)
 
-def decrypt_block(block, round_keys):
-    state = [[block[r + 4*c] for c in range(4)] for r in range(4)]
-    add_round_key(state, round_keys[10])
+
+def _decrypt_block_flat(block, rk):
+    state = list(block)
+    add_round_key(state, rk[10])
     for r in range(9, 0, -1):
         shift_rows(state, inv=True)
         sub_bytes(state, inv=True)
-        add_round_key(state, round_keys[r])
+        add_round_key(state, rk[r])
         mix_columns(state, inv=True)
     shift_rows(state, inv=True)
     sub_bytes(state, inv=True)
-    add_round_key(state, round_keys[0])
-    return bytes([state[r][c] for c in range(4) for r in range(4)])
+    add_round_key(state, rk[0])
+    return bytes(state)
+
+
+def encrypt_block(block, round_keys):
+    return _encrypt_block_flat(block, round_keys_flat(round_keys))
+
+
+def decrypt_block(block, round_keys):
+    return _decrypt_block_flat(block, round_keys_flat(round_keys))
 
 
 def pkcs7_pad(data):
@@ -133,13 +166,14 @@ def encrypt_cbc(data, round_keys, iv):
     if len(iv) != 16:
         raise ValueError("CBC IV değeri 16 bayt olmalıdır.")
 
+    rk = round_keys_flat(round_keys)
     padded_data = pkcs7_pad(data)
     ciphertext = bytearray()
     previous_block = iv
     for offset in range(0, len(padded_data), 16):
         block = padded_data[offset:offset + 16]
         mixed_block = bytes(a ^ b for a, b in zip(block, previous_block))
-        encrypted_block = encrypt_block(mixed_block, round_keys)
+        encrypted_block = _encrypt_block_flat(mixed_block, rk)
         ciphertext.extend(encrypted_block)
         previous_block = encrypted_block
     return bytes(ciphertext)
@@ -151,11 +185,12 @@ def decrypt_cbc(ciphertext, round_keys, iv):
     if not ciphertext or len(ciphertext) % 16:
         raise ValueError("CBC şifreli veri 16 baytlık bloklardan oluşmalıdır.")
 
+    rk = round_keys_flat(round_keys)
     plaintext = bytearray()
     previous_block = iv
     for offset in range(0, len(ciphertext), 16):
         block = ciphertext[offset:offset + 16]
-        decrypted_block = decrypt_block(block, round_keys)
+        decrypted_block = _decrypt_block_flat(block, rk)
         plaintext.extend(a ^ b for a, b in zip(decrypted_block, previous_block))
         previous_block = block
     return pkcs7_unpad(bytes(plaintext))
