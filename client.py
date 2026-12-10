@@ -1,148 +1,89 @@
-import socket
-import threading
-import os
-from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.asymmetric import dh
-from protokol import TIP_METIN, mesaj_al, mesaj_gonder
-from sifreleme import aes_sifrele, aes_coz
+"""Terminal istemcisi. Ağ kodunun tamamı istemci_cekirdek.py'dedir (arayüz de onu kullanır).
 
-HOST = '127.0.0.1'
-PORT = 65432
+Kullanım:   python client.py [sunucu_ip]
+Komutlar:   /dosya <PDF yolu>   seçilen PDF'i gönderir
+            cikis               programdan çıkar
+"""
+import sys
 
-def client_rsa_handshake(sock):
-    """Sunucudan gelen açık anahtarı alır, AES anahtarı üretip şifreleyerek geri yollar."""
-    public_key_bytes = sock.recv(4096)
-    server_public_key = serialization.load_pem_public_key(public_key_bytes)
-    
-    aes_key = os.urandom(16)
-    
-    encrypted_aes_key = server_public_key.encrypt(
-        aes_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-    sock.sendall(encrypted_aes_key)
-    return aes_key
+from istemci_cekirdek import (
+    IstemciBaglantisi, BaglantiHatasi, ANAHTAR_YONTEMLERI, AES_MODULLERI, VARSAYILAN_PORT,
+)
 
-def client_ecc_handshake(sock):
-    """Sunucunun açık anahtarını alır, kendi ECC anahtarını gönderir ve ortak sırrı hesaplar."""
-    # 1. Sunucunun açık anahtarını alır
-    server_pub_bytes = sock.recv(4096)
-    server_public_key = serialization.load_pem_public_key(server_pub_bytes)
-    
-    # 2. İstemci ECC anahtar çiftini üretir
-    private_key = ec.generate_private_key(ec.SECP256R1())
-    public_key = private_key.public_key()
-    
-    # 3. Kendi açık anahtarını sunucuya gönderir
-    public_key_bytes = public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo
-    )
-    sock.sendall(public_key_bytes)
-    
-    # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
-    shared_key = private_key.exchange(ec.ECDH(), server_public_key)
-    aes_key = HKDF(
-        algorithm=hashes.SHA256(),
-        length=16,
-        salt=None,
-        info=b'handshake data',
-    ).derive(shared_key)
-    
-    return aes_key
-
-def client_dh_handshake(sock):
-    """Sunucunun parametrelerini alır, kendi DH anahtarını gönderir ve ortak sırrı hesaplar."""
-    # 1. Sunucunun açık anahtarını (ve parametrelerini) al
-    server_pub_bytes = sock.recv(4096)
-    server_public_key = serialization.load_pem_public_key(server_pub_bytes)
-    
-    # 2. Sunucunun belirlediği DH parametrelerini kullanarak kendi anahtarını üret
-    parameters = server_public_key.parameters()
-    private_key = parameters.generate_private_key()
-    public_key = private_key.public_key()
-    
-    # 3. Kendi açık anahtarını sunucuya yolla
-    public_key_bytes = public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo
-    )
-    sock.sendall(public_key_bytes)
-    
-    # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
-    shared_key = private_key.exchange(server_public_key)
-    aes_key = HKDF(
-        algorithm=hashes.SHA256(),
-        length=16,
-        salt=None,
-        info=b'handshake data',
-    ).derive(shared_key)
-    
-    return aes_key
-
-# Seçim tuşu -> (algoritma adı, el sıkışma fonksiyonu). Sunucudaki tuşlarla aynı olmalı.
-# Kyber eklendiğinde buraya '4' olarak girilecek.
-EL_SIKISMALAR = {
-    '1': ("RSA-2048", client_rsa_handshake),
-    '2': ("ECC (ECDH)", client_ecc_handshake),
-    '3': ("DH-2048", client_dh_handshake),
-}
+ETIKETLER = {"sistem": "[Sistem]", "gelen": "", "hata": "[HATA]"}
 
 
-def dinle(s, anahtar):
-    """Sunucudan gelen şifreli mesajları çözüp sürekli ekrana yazar."""
-    try:
-        while True:
-            cerceve = mesaj_al(s)
-            if cerceve is None:
-                print("Sunucu bağlantıyı kapattı.")
-                break
-            tip, veri = cerceve
-            if tip == TIP_METIN:
-                try:
-                    print(aes_coz(anahtar, veri).decode('utf-8'))
-                except ValueError:
-                    print("[İSTEMCİ] Gelen bir mesaj çözülemedi, atlandı.")
-    except (OSError, ValueError):
-        pass
+def olay(tur, metin):
+    on_ek = ETIKETLER.get(tur, "")
+    print(f"{on_ek} {metin}".strip())
 
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-    s.connect((HOST, PORT))
 
-    # --- Algoritma seçimi ---
-    print("Anahtar dağıtım yöntemini seçin:")
-    for tus, (ad, _) in EL_SIKISMALAR.items():
-        print(f"  {tus} - {ad}")
+def secim_sor(baslik, secenekler, varsayilan):
+    """secenekler: {tus: ad}. Boş bırakılırsa varsayılan seçilir."""
+    print(baslik)
+    for tus, ad in secenekler.items():
+        print(f"  {tus} - {ad}" + ("  (varsayılan)" if tus == varsayilan else ""))
     while True:
-        secim = input("Seçiminiz: ").strip()
-        if secim in EL_SIKISMALAR:
-            break
+        secim = input("Seçiminiz: ").strip() or varsayilan
+        if secim in secenekler:
+            return secim
         print("Geçersiz seçim, tekrar deneyin.")
 
-    algo_adi, el_sikisma = EL_SIKISMALAR[secim]
-    s.sendall(secim.encode())  # sunucuya 1 bayt: seçilen algoritma
 
-    # --- Seçilen algoritmayla el sıkışma ---
-    aes_anahtari = el_sikisma(s)
-    print(f"[İSTEMCİ] {algo_adi} el sıkışması tamamlandı. Ortak AES Anahtarı (Hex): {aes_anahtari.hex()}")
+def main():
+    ip = sys.argv[1] if len(sys.argv) > 1 else input("Sunucu IP adresi [127.0.0.1]: ").strip() or "127.0.0.1"
 
-    print("Sunucuya bağlanıldı. Çıkmak için 'cikis' yazın.")
-    threading.Thread(target=dinle, args=(s, aes_anahtari), daemon=True).start()
+    mod = secim_sor("Çalışma modu:", {"1": "Güvenli mod (AES ile şifreli)", "2": "Güvensiz mod (şifresiz)"}, "1")
+    guvenli = mod == "1"
+    yontem, aes_modulu = "1", "sifreleme"
+    if guvenli:
+        yontem = secim_sor("Anahtar dağıtım yöntemini seçin:",
+                           {tus: ad for tus, (ad, fonk) in ANAHTAR_YONTEMLERI.items() if fonk}, "1")
+        aes_tus = secim_sor("AES uygulaması:", {"1": "Kütüphaneli AES", "2": "Manuel AES (yavaş)"}, "1")
+        aes_modulu = list(AES_MODULLERI)[int(aes_tus) - 1]
 
+    bag = IstemciBaglantisi(olay)
     try:
-        while True:
+        bag.baglan(ip, VARSAYILAN_PORT, guvenli, yontem, aes_modulu)
+    except BaglantiHatasi as e:
+        print(f"[HATA] {e}")
+        return
+
+    print("Mesaj yazıp Enter'a basın. PDF göndermek için: /dosya <yol>   Çıkmak için: cikis")
+    try:
+        while bag.bagli:
             mesaj = input()
             if mesaj.strip().lower() in ("cikis", "çıkış"):
                 break
-            if mesaj:
-                mesaj_gonder(s, TIP_METIN, aes_sifrele(aes_anahtari, mesaj.encode('utf-8')))
+            if not mesaj.strip():
+                continue
+            try:
+                if mesaj.startswith("/dosya"):
+                    yol = mesaj[len("/dosya"):].strip().strip('"').strip("'")
+                    if not yol:
+                        print("[HATA] Kullanım: /dosya <PDF yolu>")
+                        continue
+                    son = [-1]
+
+                    def ilerleme(gonderilen, toplam):
+                        yuzde = gonderilen * 100 // toplam
+                        if yuzde // 25 > son[0] // 25:
+                            son[0] = yuzde
+                            print(f"[Sistem] Gönderiliyor... %{yuzde}")
+                    bag.dosya_gonder(yol, ilerleme)
+                    print("[Sistem] Dosya gönderildi, sunucunun onayı bekleniyor.")
+                else:
+                    bag.metin_gonder(mesaj)
+            except ValueError as e:         # geçersiz dosya
+                print(f"[HATA] {e}")
+            except BaglantiHatasi as e:
+                print(f"[HATA] {e}")
+                break
     except (KeyboardInterrupt, EOFError):
         pass
+    finally:
+        bag.kapat()
+
+
+if __name__ == "__main__":
+    main()

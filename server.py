@@ -1,3 +1,6 @@
+import hashlib
+import json
+import os
 import socket
 import threading
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -7,16 +10,24 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.asymmetric import dh
-from protokol import TIP_METIN, mesaj_al, mesaj_gonder
+from protokol import (
+    TIP_METIN, TIP_DOSYA_BASLA, TIP_DOSYA_PARCA, TIP_DOSYA_BITIR,
+    SECIM_GUVENSIZ, ONAY_TAMAM, ONAY_RED,
+    MAX_DOSYA, DOSYA_PARCA_BOYUTU, PDF_IMZASI,
+    mesaj_al, mesaj_gonder, guvenli_dosya_adi, benzersiz_yol,
+)
 from sifreleme import aes_sifrele, aes_coz
 
-HOST = '127.0.0.1'
+# 0.0.0.0: sunucu aynı ağdaki diğer bilgisayarlardan da bağlantı kabul eder.
+# (127.0.0.1 yazılırsa yalnızca bu bilgisayardan bağlanılabilir.)
+HOST = '0.0.0.0'
 PORT = 65432
+DOSYA_KLASORU = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sunucu_dosyalari")
 
 clients = {}
 clients_lock = threading.Lock()
 
-# Her istemcinin sunucuyla paylaştığı AES-128 anahtarı: {conn: aes_key}
+# El sıkışmasını tamamlamış istemciler: {conn: aes_key}. Güvensiz modda değer None'dır.
 anahtarlar = {}
 
 # DH parametreleri pahalı olduğu için bir kez üretilip tüm bağlantılarda kullanılır
@@ -44,15 +55,15 @@ def server_rsa_handshake(conn):
     """Bu bağlantıya özel anahtar çifti üretir ve istemciden gelen şifreli AES anahtarını çözer."""
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_key = private_key.public_key()
-    
+
     public_key_bytes = public_key.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
     conn.sendall(public_key_bytes)
-    
+
     encrypted_aes_key = conn.recv(4096)
-    
+
     aes_key = private_key.decrypt(
         encrypted_aes_key,
         padding.OAEP(
@@ -68,18 +79,18 @@ def server_ecc_handshake(conn):
     # 1. Sunucu ECC anahtar çiftini üretir
     private_key = ec.generate_private_key(ec.SECP256R1())
     public_key = private_key.public_key()
-    
+
     # 2. Açık anahtarı istemciye gönderir
     public_key_bytes = public_key.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
     conn.sendall(public_key_bytes)
-    
+
     # 3. İstemcinin açık anahtarını alır
     client_pub_bytes = conn.recv(4096)
     client_public_key = serialization.load_pem_public_key(client_pub_bytes)
-    
+
     # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
     shared_key = private_key.exchange(ec.ECDH(), client_public_key)
     aes_key = HKDF(
@@ -88,7 +99,7 @@ def server_ecc_handshake(conn):
         salt=None,
         info=b'handshake data',
     ).derive(shared_key)
-    
+
     return aes_key
 
 def server_dh_handshake(conn):
@@ -97,18 +108,18 @@ def server_dh_handshake(conn):
     parameters = dh_parametrelerini_al()
     private_key = parameters.generate_private_key()
     public_key = private_key.public_key()
-    
+
     # 2. Açık anahtarı (ve içindeki parametreleri) istemciye gönder
     public_key_bytes = public_key.public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
     conn.sendall(public_key_bytes)
-    
+
     # 3. İstemcinin açık anahtarını al
     client_pub_bytes = conn.recv(4096)
     client_public_key = serialization.load_pem_public_key(client_pub_bytes)
-    
+
     # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
     shared_key = private_key.exchange(client_public_key)
     aes_key = HKDF(
@@ -117,11 +128,11 @@ def server_dh_handshake(conn):
         salt=None,
         info=b'handshake data',
     ).derive(shared_key)
-    
+
     return aes_key
 
 # İstemcinin gönderdiği seçim baytı -> (algoritma adı, el sıkışma fonksiyonu)
-# Kyber eklendiğinde buraya b'4' olarak girilecek.
+# Kyber eklendiğinde buraya b'4' olarak girilecek. Şimdilik b'4' seçilirse sunucu reddeder.
 EL_SIKISMALAR = {
     b'1': ("RSA-2048", server_rsa_handshake),
     b'2': ("ECC (ECDH)", server_ecc_handshake),
@@ -129,60 +140,179 @@ EL_SIKISMALAR = {
 }
 
 
+def paketle(anahtar, veri):
+    """Güvenli istemci için şifreler, güvensiz (anahtar=None) istemci için veriyi olduğu gibi bırakır."""
+    return veri if anahtar is None else aes_sifrele(anahtar, veri)
+
+
+def paketten_cikar(anahtar, paket):
+    return paket if anahtar is None else aes_coz(anahtar, paket)
+
+
 def yonlendir(gonderen_conn, tip, duz_veri):
     """Düz (çözülmüş) veriyi, her alıcının KENDİ AES anahtarıyla yeniden şifreleyip iletir.
 
-    Henüz el sıkışması süren bir istemciye mesaj gönderilmez, aksi halde
-    el sıkışma baytlarıyla karışırdı. clients_lock tutulduğu için aynı soketa
-    aynı anda iki thread yazamaz, çerçeveler iç içe geçmez.
+    Güvensiz moddaki alıcıya şifresiz gider. Henüz el sıkışması süren bir istemciye mesaj
+    gönderilmez, aksi halde el sıkışma baytlarıyla karışırdı. clients_lock tutulduğu için aynı
+    soketa aynı anda iki thread yazamaz, çerçeveler iç içe geçmez.
     """
     with clients_lock:
         for conn, alici_anahtari in list(anahtarlar.items()):
             if conn is gonderen_conn:
                 continue
             try:
-                mesaj_gonder(conn, tip, aes_sifrele(alici_anahtari, duz_veri))
+                mesaj_gonder(conn, tip, paketle(alici_anahtari, duz_veri))
             except OSError:
                 pass
+
+
+def gondericiye_bildir(conn, metin):
+    """Yalnızca tek bir istemciye sunucudan bilgi mesajı gönderir."""
+    with clients_lock:
+        if conn not in anahtarlar:
+            return
+        try:
+            mesaj_gonder(conn, TIP_METIN, paketle(anahtarlar[conn], metin.encode('utf-8')))
+        except OSError:
+            pass
+
+
+def dosya_yonlendir(gonderen_conn, gonderen_etiketi, ad, icerik, ozet):
+    """Alınıp doğrulanan dosyayı her alıcının kendi anahtarıyla yeniden şifreleyip parça parça iletir.
+    Kaç istemciye iletildiğini döner. Tüm dosya boyunca kilit tutulur, böylece iki dosya iç içe geçmez."""
+    baslik = json.dumps({"ad": ad, "boyut": len(icerik), "gonderen": gonderen_etiketi},
+                        ensure_ascii=False).encode('utf-8')
+    iletilen = 0
+    with clients_lock:
+        for conn, alici_anahtari in list(anahtarlar.items()):
+            if conn is gonderen_conn:
+                continue
+            try:
+                mesaj_gonder(conn, TIP_DOSYA_BASLA, paketle(alici_anahtari, baslik))
+                for i in range(0, len(icerik), DOSYA_PARCA_BOYUTU):
+                    mesaj_gonder(conn, TIP_DOSYA_PARCA, paketle(alici_anahtari, icerik[i:i + DOSYA_PARCA_BOYUTU]))
+                mesaj_gonder(conn, TIP_DOSYA_BITIR, paketle(alici_anahtari, ozet))
+                iletilen += 1
+            except OSError:
+                pass
+    return iletilen
+
+
+class DosyaAlimi:
+    """Bir istemciden gelmekte olan PDF'in durumu. Dosya tamamen gelip doğrulanmadan kimseye iletilmez."""
+    def __init__(self, ad, boyut):
+        self.ad = ad
+        self.boyut = boyut
+        self.parcalar = []
+        self.alinan = 0
+        self.ozet = hashlib.sha256()
+        self.red_nedeni = None     # doluysa dosya reddedildi, gelen parçalar atılır
+
 
 def istemci_yonet(conn, addr, no):
     """Her istemci için ayrı thread'de çalışır."""
     print(f"Bağlantı sağlandı: İstemci {no} {addr}")
+    etiket = f"İstemci {no}"
     try:
-        # --- Algoritma seçimi: istemci ilk olarak 1 bayt gönderir ---
+        # --- Seçim: istemci ilk olarak 1 bayt gönderir ('0' = güvensiz mod, '1'..'4' = algoritma) ---
         secim = conn.recv(1)
-        if secim not in EL_SIKISMALAR:
-            print(f"[SUNUCU] İstemci {no} geçersiz algoritma seçti: {secim!r}")
+        if secim == SECIM_GUVENSIZ:
+            conn.sendall(ONAY_TAMAM)
+            aes_anahtari = None
+            print(f"[SUNUCU] {etiket} GÜVENSİZ modda bağlandı (şifreleme yok).")
+        elif secim in EL_SIKISMALAR:
+            algo_adi, el_sikisma = EL_SIKISMALAR[secim]
+            conn.sendall(ONAY_TAMAM)
+            # --- Seçilen algoritmayla el sıkışma ---
+            aes_anahtari = el_sikisma(conn)
+            print(f"[SUNUCU] {etiket} ile {algo_adi} el sıkışması tamamlandı. Ortak AES (Hex): {aes_anahtari.hex()}")
+        else:
+            conn.sendall(ONAY_RED)
+            print(f"[SUNUCU] {etiket} desteklenmeyen seçim gönderdi: {secim!r}, bağlantı kapatılıyor.")
             return
-        algo_adi, el_sikisma = EL_SIKISMALAR[secim]
-
-        # --- Seçilen algoritmayla el sıkışma ---
-        aes_anahtari = el_sikisma(conn)
         with clients_lock:
             anahtarlar[conn] = aes_anahtari
-        print(f"[SUNUCU] İstemci {no} ile {algo_adi} el sıkışması tamamlandı. Ortak AES (Hex): {aes_anahtari.hex()}")
+        gizlilik = "şifresiz" if aes_anahtari is None else "şifreli"
+
+        aktarim = None   # devam eden dosya alımı
+
+        def reddet(alim, neden):
+            alim.red_nedeni = neden
+            print(f"[SUNUCU] {etiket}: '{alim.ad}' reddedildi: {neden}")
+            gondericiye_bildir(conn, f"[SUNUCU] '{alim.ad}' reddedildi: {neden}")
 
         while True:
             cerceve = mesaj_al(conn)
             if cerceve is None:
                 break
-            tip, veri = cerceve
+            tip, paket = cerceve
+            try:
+                veri = paketten_cikar(aes_anahtari, paket)
+            except ValueError:
+                print(f"[SUNUCU] {etiket}: paket çözülemedi (bozuk veri ya da yanlış anahtar), atlandı.")
+                continue
+
             if tip == TIP_METIN:
-                # 1) Gönderenin anahtarıyla çöz
                 try:
-                    mesaj = aes_coz(aes_anahtari, veri).decode('utf-8')
-                except ValueError:  # UnicodeDecodeError de ValueError'dır
-                    print(f"[SUNUCU] İstemci {no}: mesaj çözülemedi (bozuk veri ya da yanlış anahtar), atlandı.")
+                    mesaj = veri.decode('utf-8')
+                except UnicodeDecodeError:
+                    print(f"[SUNUCU] {etiket}: metin çözülemedi, atlandı.")
                     continue
-                print(f"İstemci {no} -> diğerlerine: {mesaj}  (gelen şifreli paket: {len(veri)} bayt)")
-                # 2) Her alıcının kendi anahtarıyla yeniden şifreleyip ilet
-                yonlendir(conn, TIP_METIN, f"[İstemci {no}] {mesaj}".encode('utf-8'))
+                print(f"{etiket} -> diğerlerine: {mesaj}  (gelen {gizlilik} paket: {len(paket)} bayt)")
+                yonlendir(conn, TIP_METIN, f"[{etiket}] {mesaj}".encode('utf-8'))
+
+            elif tip == TIP_DOSYA_BASLA:
+                try:
+                    bilgi = json.loads(veri.decode('utf-8'))
+                    aktarim = DosyaAlimi(guvenli_dosya_adi(bilgi["ad"]), int(bilgi["boyut"]))
+                except (ValueError, KeyError, TypeError):
+                    aktarim = DosyaAlimi("?", 0)
+                    reddet(aktarim, "dosya başlığı geçersiz")
+                    continue
+                if not 0 < aktarim.boyut <= MAX_DOSYA:
+                    reddet(aktarim, f"boyut geçersiz ya da sınırı aşıyor (en çok {MAX_DOSYA // 1024 // 1024} MB)")
+                else:
+                    print(f"[SUNUCU] {etiket} dosya gönderiyor: {aktarim.ad} ({aktarim.boyut / 1024:.1f} KB)")
+
+            elif tip == TIP_DOSYA_PARCA:
+                if aktarim is None or aktarim.red_nedeni:
+                    continue
+                if aktarim.alinan == 0 and not veri.startswith(PDF_IMZASI):
+                    reddet(aktarim, "dosya PDF değil (içeriği %PDF- ile başlamıyor)")
+                    continue
+                aktarim.alinan += len(veri)
+                if aktarim.alinan > aktarim.boyut:
+                    reddet(aktarim, "dosya bildirilen boyuttan büyük")
+                    continue
+                aktarim.parcalar.append(veri)
+                aktarim.ozet.update(veri)
+
+            elif tip == TIP_DOSYA_BITIR:
+                if aktarim is None:
+                    continue
+                bitti, aktarim = aktarim, None
+                if bitti.red_nedeni:
+                    continue
+                if bitti.alinan != bitti.boyut or bitti.ozet.digest() != veri:
+                    reddet(bitti, "boyut ya da SHA-256 doğrulaması başarısız (dosya bozuk gelmiş)")
+                    continue
+                icerik = b"".join(bitti.parcalar)
+                yol = benzersiz_yol(DOSYA_KLASORU, f"istemci{no}_{bitti.ad}")
+                with open(yol, "wb") as f:
+                    f.write(icerik)
+                print(f"[SUNUCU] {etiket}: {bitti.ad} alındı ({len(icerik) / 1024:.1f} KB), SHA-256 doğrulandı, "
+                      f"kaydedildi: {yol}")
+                iletilen = dosya_yonlendir(conn, etiket, bitti.ad, icerik, veri)
+                sonuc = (f"{iletilen} istemciye iletildi" if iletilen
+                         else "şu an bağlı başka istemci yok, yalnızca sunucuya kaydedildi")
+                gondericiye_bildir(conn, f"[SUNUCU] '{bitti.ad}' alındı, doğrulandı, {sonuc}.")
+
             else:
-                print(f"[SUNUCU] İstemci {no} bilinmeyen mesaj türü gönderdi: {tip!r}")
+                print(f"[SUNUCU] {etiket} bilinmeyen mesaj türü gönderdi: {tip!r}")
     except ConnectionError:
         pass
     except Exception as e:
-        print(f"[SUNUCU] İstemci {no} ile hata: {e}")
+        print(f"[SUNUCU] {etiket} ile hata: {e}")
     finally:
         with clients_lock:
             clients.pop(conn, None)
@@ -190,11 +320,28 @@ def istemci_yonet(conn, addr, no):
         conn.close()
         print(f"İstemci {no} ayrıldı.")
 
+
+def yerel_ip():
+    """Bu bilgisayarın yerel ağdaki adresini bulur (hiçbir veri gönderilmez)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as t:
+            t.connect(("10.255.255.255", 1))
+            return t.getsockname()[0]
+    except OSError:
+        return None
+
+
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((HOST, PORT))
     s.listen()
     print(f"Sunucu {HOST}:{PORT} adresinde dinleniyor...")
+    ip = yerel_ip()
+    if ip:
+        print(f"Aynı ağdaki diğer bilgisayarlar istemcide şu adresi girmeli: {ip}")
+    print(f"Alınan PDF'ler şu klasöre kaydedilir: {DOSYA_KLASORU}")
+    # DH parametreleri sunucu açılırken arka planda hazırlanır, ilk DH istemcisi uzun beklemesin
+    threading.Thread(target=dh_parametrelerini_al, daemon=True).start()
 
     try:
         while True:

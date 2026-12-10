@@ -9,14 +9,59 @@ birkaç recv()'e bölünebilir. Bu yüzden el sıkışma bittikten sonra her mes
     +----------------+---------+----------------------+
 
 uzunluk: "veri" kısmının bayt sayısı (tür baytı dahil değil), big-endian.
+
+Bağlantı kurulumu (çerçeveleme başlamadan önce):
+    istemci -> sunucu : 1 bayt seçim  ('0' = güvensiz mod, '1'..'4' = anahtar yöntemi)
+    sunucu  -> istemci: 1 bayt onay   (ONAY_TAMAM ya da ONAY_RED)
+    sonra güvenli modda seçilen algoritmanın el sıkışması yapılır.
+
+Dosya aktarımı (PDF) üç çerçeveyle yapılır:
+    TIP_DOSYA_BASLA : JSON {"ad": ..., "boyut": ...}
+    TIP_DOSYA_PARCA : dosyanın DOSYA_PARCA_BOYUTU baytlık parçaları (tekrarlanır)
+    TIP_DOSYA_BITIR : tüm dosyanın SHA-256 özeti (32 bayt), alıcı bütünlüğü bununla doğrular
+Güvenli modda her çerçevenin veri kısmı AES ile şifrelidir, güvensiz modda düz gider.
 """
+import os
+import re
 import struct
 
-# Mesaj türleri. Dosya aktarımı eklenince yeni türler buraya girecek.
+# --- Bağlantı kurulumu ---
+SECIM_GUVENSIZ = b'0'
+ONAY_TAMAM = b'K'
+ONAY_RED = b'R'
+
+# --- Mesaj türleri (çerçevedeki tür baytı) ---
 TIP_METIN = b'T'
+TIP_DOSYA_BASLA = b'B'   # sunucu iletirken JSON'a "gonderen" alanını da ekler
+TIP_DOSYA_PARCA = b'P'
+TIP_DOSYA_BITIR = b'E'
 
 BASLIK = struct.Struct('>I')       # 4 baytlık işaretsiz tamsayı
 MAX_VERI = 16 * 1024 * 1024        # Bozuk/kötü niyetli uzunluklara karşı sınır (16 MB)
+MAX_DOSYA = MAX_VERI - 64          # Gönderilebilecek en büyük PDF (client_gui.py de aynı sınırı kullanıyor)
+DOSYA_PARCA_BOYUTU = 16 * 1024     # Dosya bu boyutta parçalara bölünerek gönderilir
+PDF_IMZASI = b"%PDF-"              # Her geçerli PDF dosyası bu 5 baytla başlar
+
+
+def guvenli_dosya_adi(ad):
+    """Karşı taraftan gelen dosya adını güvenli hale getirir (klasör geçişi, garip karakter yok)."""
+    ad = os.path.basename(str(ad).replace("\\", "/"))
+    ad = re.sub(r"[^\w.\- ()\[\]]", "_", ad).strip(" .")[:100]
+    if not ad.lower().endswith(".pdf"):
+        ad = (ad or "dosya") + ".pdf"
+    return ad
+
+
+def benzersiz_yol(klasor, ad):
+    """klasor/ad zaten varsa ad_1, ad_2... diyerek var olan bir dosyanın üstüne yazmayan yol döner."""
+    os.makedirs(klasor, exist_ok=True)
+    taban, uzanti = os.path.splitext(ad)
+    yol = os.path.join(klasor, ad)
+    n = 1
+    while os.path.exists(yol):
+        yol = os.path.join(klasor, f"{taban}_{n}{uzanti}")
+        n += 1
+    return yol
 
 
 def _tam_oku(sock, n):
