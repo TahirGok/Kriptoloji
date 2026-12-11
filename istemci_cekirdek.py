@@ -31,12 +31,18 @@ from cryptography.hazmat.primitives.asymmetric import dh
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+try:
+    # ML-KEM (Kyber) cryptography 47+ sürümünde yerleşik gelir; ek kütüphane gerekmez.
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+except ImportError:
+    mlkem = None
 
 from protokol import (
     TIP_METIN, TIP_DOSYA_BASLA, TIP_DOSYA_PARCA, TIP_DOSYA_BITIR,
     SECIM_GUVENSIZ, ONAY_TAMAM, ONAY_RED,
     MAX_DOSYA, DOSYA_PARCA_BOYUTU, PDF_IMZASI,
     mesaj_al, mesaj_gonder, guvenli_dosya_adi, benzersiz_yol,
+    anahtar_gonder, anahtar_al,
 )
 
 VARSAYILAN_PORT = 65432
@@ -55,7 +61,7 @@ class BaglantiHatasi(Exception):
 # ---------------------------------------------------------------------------
 def client_rsa_handshake(sock):
     """Sunucudan gelen açık anahtarı alır, AES anahtarı üretip şifreleyerek geri yollar."""
-    public_key_bytes = sock.recv(4096)
+    public_key_bytes = anahtar_al(sock)
     server_public_key = serialization.load_pem_public_key(public_key_bytes)
 
     aes_key = os.urandom(16)
@@ -68,14 +74,14 @@ def client_rsa_handshake(sock):
             label=None
         )
     )
-    sock.sendall(encrypted_aes_key)
+    anahtar_gonder(sock, encrypted_aes_key)
     return aes_key
 
 
 def client_ecc_handshake(sock):
     """Sunucunun açık anahtarını alır, kendi ECC anahtarını gönderir ve ortak sırrı hesaplar."""
     # 1. Sunucunun açık anahtarını alır
-    server_pub_bytes = sock.recv(4096)
+    server_pub_bytes = anahtar_al(sock)
     server_public_key = serialization.load_pem_public_key(server_pub_bytes)
 
     # 2. İstemci ECC anahtar çiftini üretir
@@ -87,7 +93,7 @@ def client_ecc_handshake(sock):
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    sock.sendall(public_key_bytes)
+    anahtar_gonder(sock, public_key_bytes)
 
     # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
     shared_key = private_key.exchange(ec.ECDH(), server_public_key)
@@ -104,7 +110,7 @@ def client_ecc_handshake(sock):
 def client_dh_handshake(sock):
     """Sunucunun parametrelerini alır, kendi DH anahtarını gönderir ve ortak sırrı hesaplar."""
     # 1. Sunucunun açık anahtarını (ve parametrelerini) al
-    server_pub_bytes = sock.recv(4096)
+    server_pub_bytes = anahtar_al(sock)
     server_public_key = serialization.load_pem_public_key(server_pub_bytes)
 
     # 2. Sunucunun belirlediği DH parametrelerini kullanarak kendi anahtarını üret
@@ -117,7 +123,7 @@ def client_dh_handshake(sock):
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    sock.sendall(public_key_bytes)
+    anahtar_gonder(sock, public_key_bytes)
 
     # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
     shared_key = private_key.exchange(server_public_key)
@@ -131,13 +137,37 @@ def client_dh_handshake(sock):
     return aes_key
 
 
+def client_kyber_handshake(sock):
+    """Kyber (ML-KEM-768): sunucunun açık anahtarını alır, ortak sırrı kapsüller
+    (encapsulate) ve ciphertext'i sunucuya gönderir."""
+    # 1. Sunucunun açık anahtarını alır (1184 bayt)
+    server_public_key = mlkem.MLKEM768PublicKey.from_public_bytes(anahtar_al(sock))
+
+    # 2. Rastgele ortak sır üretip sunucunun açık anahtarıyla kapsüller
+    shared_secret, ciphertext = server_public_key.encapsulate()
+
+    # 3. Ciphertext'i sunucuya gönderir (1088 bayt); sunucu bunu açıp aynı sırra ulaşır
+    anahtar_gonder(sock, ciphertext)
+
+    # 4. Ortak sırdan 16 byte AES-128 anahtarı türetir (DH/ECC ile aynı yöntem)
+    aes_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=16,
+        salt=None,
+        info=b'handshake data',
+    ).derive(shared_secret)
+
+    return aes_key
+
+
 # Seçim tuşu -> (algoritma adı, el sıkışma fonksiyonu). Sunucudaki tuşlarla aynı olmalı.
 # Fonksiyonu None olan yöntem sunucuya bildirilir, ama sunucu henüz desteklemiyorsa reddeder.
 ANAHTAR_YONTEMLERI = {
     "1": ("RSA-2048", client_rsa_handshake),
     "2": ("ECC (ECDH)", client_ecc_handshake),
     "3": ("DH-2048", client_dh_handshake),
-    "4": ("Kyber (ML-KEM-768)", None),   # Tahir'in Kyber el sıkışması eklenince doldurulacak
+    # cryptography sürümü ML-KEM desteklemiyorsa None kalır ve arayüzde listelenmez
+    "4": ("Kyber (ML-KEM-768)", client_kyber_handshake if mlkem is not None else None),
 }
 
 

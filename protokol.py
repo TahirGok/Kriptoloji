@@ -15,6 +15,16 @@ Bağlantı kurulumu (çerçeveleme başlamadan önce):
     sunucu  -> istemci: 1 bayt onay   (ONAY_TAMAM ya da ONAY_RED)
     sonra güvenli modda seçilen algoritmanın el sıkışması yapılır.
 
+El sıkışma verileri (açık anahtar, RSA ile şifreli AES anahtarı, Kyber ciphertext'i)
+anahtar_gonder / anahtar_al ile 4 baytlık uzunluk önekiyle gönderilir:
+
+    +----------------+----------------------+
+    | uzunluk (4 B)  | veri (uzunluk kadar) |
+    +----------------+----------------------+
+
+Böylece TCP veriyi birkaç parçaya bölse de alıcı eksiksiz okur (örneğin Kyber açık
+anahtarı 1184 B, ciphertext'i 1088 B; tek bir recv() ile gelmeyebilir).
+
 Dosya aktarımı (PDF) üç çerçeveyle yapılır:
     TIP_DOSYA_BASLA : JSON {"ad": ..., "boyut": ...}
     TIP_DOSYA_PARCA : dosyanın DOSYA_PARCA_BOYUTU baytlık parçaları (tekrarlanır)
@@ -38,6 +48,7 @@ TIP_DOSYA_BITIR = b'E'
 
 BASLIK = struct.Struct('>I')       # 4 baytlık işaretsiz tamsayı
 MAX_VERI = 16 * 1024 * 1024        # Bozuk/kötü niyetli uzunluklara karşı sınır (16 MB)
+MAX_EL_SIKISMA = 64 * 1024         # El sıkışma verisi için sınır (en büyüğü DH PEM'i, ~1 KB)
 MAX_DOSYA = MAX_VERI - 64          # Gönderilebilecek en büyük PDF (client_gui.py de aynı sınırı kullanıyor)
 DOSYA_PARCA_BOYUTU = 16 * 1024     # Dosya bu boyutta parçalara bölünerek gönderilir
 PDF_IMZASI = b"%PDF-"              # Her geçerli PDF dosyası bu 5 baytla başlar
@@ -77,6 +88,27 @@ def _tam_oku(sock, n):
         parcalar.append(parca)
         kalan -= len(parca)
     return b''.join(parcalar)
+
+
+def anahtar_gonder(sock, veri):
+    """El sıkışma verisini (açık anahtar, ciphertext...) 4 baytlık uzunluk önekiyle gönderir."""
+    if len(veri) > MAX_EL_SIKISMA:
+        raise ValueError("El sıkışma verisi çok büyük.")
+    sock.sendall(BASLIK.pack(len(veri)) + veri)
+
+
+def anahtar_al(sock):
+    """anahtar_gonder ile gönderilen el sıkışma verisini eksiksiz okur."""
+    baslik = _tam_oku(sock, BASLIK.size)
+    if baslik is None:
+        raise ConnectionError("El sıkışma sırasında bağlantı kapandı.")
+    (uzunluk,) = BASLIK.unpack(baslik)
+    if uzunluk == 0 or uzunluk > MAX_EL_SIKISMA:
+        raise ValueError(f"Geçersiz el sıkışma uzunluğu: {uzunluk}")
+    veri = _tam_oku(sock, uzunluk)
+    if veri is None:
+        raise ConnectionError("El sıkışma sırasında bağlantı kapandı.")
+    return veri
 
 
 def mesaj_gonder(sock, tip, veri):

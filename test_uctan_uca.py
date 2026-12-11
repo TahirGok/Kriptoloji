@@ -3,7 +3,7 @@
 istemci_cekirdek.IstemciBaglantisi ile bağlanır ve sunucu üzerinden haberleşir.
 
 Denenenler:
-- Her anahtar yöntemi (RSA, ECC, DH) x her AES uygulaması (kütüphaneli, manuel) ile iki yönlü metin
+- Her anahtar yöntemi (RSA, ECC, DH, Kyber) x her AES uygulaması (kütüphaneli, manuel) ile iki yönlü metin
 - Bir istemci manuel, diğeri kütüphaneli AES kullanırken haberleşme (çapraz uyumluluk)
 - Güvensiz mod ve güvenli/güvensiz karışık istemciler
 - PDF aktarımı: alınan dosya gönderilenle bayt bayt aynı mı, gönderen onay alıyor mu

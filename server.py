@@ -10,11 +10,17 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.asymmetric import dh
+try:
+    # ML-KEM (Kyber) cryptography 47+ sürümünde yerleşik gelir; ek kütüphane gerekmez.
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+except ImportError:
+    mlkem = None
 from protokol import (
     TIP_METIN, TIP_DOSYA_BASLA, TIP_DOSYA_PARCA, TIP_DOSYA_BITIR,
     SECIM_GUVENSIZ, ONAY_TAMAM, ONAY_RED,
     MAX_DOSYA, DOSYA_PARCA_BOYUTU, PDF_IMZASI,
     mesaj_al, mesaj_gonder, guvenli_dosya_adi, benzersiz_yol,
+    anahtar_gonder, anahtar_al,
 )
 from sifreleme import aes_sifrele, aes_coz
 
@@ -60,9 +66,9 @@ def server_rsa_handshake(conn):
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    conn.sendall(public_key_bytes)
+    anahtar_gonder(conn, public_key_bytes)
 
-    encrypted_aes_key = conn.recv(4096)
+    encrypted_aes_key = anahtar_al(conn)
 
     aes_key = private_key.decrypt(
         encrypted_aes_key,
@@ -85,10 +91,10 @@ def server_ecc_handshake(conn):
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    conn.sendall(public_key_bytes)
+    anahtar_gonder(conn, public_key_bytes)
 
     # 3. İstemcinin açık anahtarını alır
-    client_pub_bytes = conn.recv(4096)
+    client_pub_bytes = anahtar_al(conn)
     client_public_key = serialization.load_pem_public_key(client_pub_bytes)
 
     # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
@@ -114,10 +120,10 @@ def server_dh_handshake(conn):
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    conn.sendall(public_key_bytes)
+    anahtar_gonder(conn, public_key_bytes)
 
     # 3. İstemcinin açık anahtarını al
-    client_pub_bytes = conn.recv(4096)
+    client_pub_bytes = anahtar_al(conn)
     client_public_key = serialization.load_pem_public_key(client_pub_bytes)
 
     # 4. Ortak sırrı hesaplar ve 16 byte AES anahtarı türetir
@@ -131,13 +137,43 @@ def server_dh_handshake(conn):
 
     return aes_key
 
+def server_kyber_handshake(conn):
+    """Kyber (ML-KEM-768): sunucu açık anahtarını gönderir, istemcinin kapsüllediği
+    ciphertext'i kendi gizli anahtarıyla açar (decapsulate) ve ortak sırrı elde eder."""
+    # 1. Sunucu bu bağlantıya özel ML-KEM-768 anahtar çiftini üretir
+    private_key = mlkem.MLKEM768PrivateKey.generate()
+    public_key_bytes = private_key.public_key().public_bytes_raw()   # 1184 bayt
+
+    # 2. Açık anahtarı istemciye gönderir
+    anahtar_gonder(conn, public_key_bytes)
+
+    # 3. İstemcinin kapsüllediği ciphertext'i alır (1088 bayt)
+    ciphertext = anahtar_al(conn)
+
+    # 4. Kapsülü açar: istemcinin ürettiği 32 baytlık ortak sırra ulaşır
+    shared_secret = private_key.decapsulate(ciphertext)
+
+    # 5. Ortak sırdan 16 byte AES-128 anahtarı türetir (DH/ECC ile aynı yöntem)
+    aes_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=16,
+        salt=None,
+        info=b'handshake data',
+    ).derive(shared_secret)
+
+    return aes_key
+
 # İstemcinin gönderdiği seçim baytı -> (algoritma adı, el sıkışma fonksiyonu)
-# Kyber eklendiğinde buraya b'4' olarak girilecek. Şimdilik b'4' seçilirse sunucu reddeder.
 EL_SIKISMALAR = {
     b'1': ("RSA-2048", server_rsa_handshake),
     b'2': ("ECC (ECDH)", server_ecc_handshake),
     b'3': ("DH-2048", server_dh_handshake),
 }
+if mlkem is not None:
+    EL_SIKISMALAR[b'4'] = ("Kyber (ML-KEM-768)", server_kyber_handshake)
+else:
+    print("[SUNUCU] Uyarı: kurulu cryptography sürümü ML-KEM desteklemiyor, Kyber devre dışı. "
+          "Çözüm: pip install -r requirements.txt")
 
 
 def paketle(anahtar, veri):
