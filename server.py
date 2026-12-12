@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import threading
+import warnings
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import hashes
@@ -23,6 +24,10 @@ from protokol import (
     anahtar_gonder, anahtar_al,
 )
 from sifreleme import aes_sifrele, aes_coz
+
+# cryptography, Diffie-Hellman'ı "eski yöntem" diye işaretleyip her kullanımda uyarı verir.
+# Proje dokümanı DH'yi istediği için kullanıyoruz; konsolu kirletmesin diye yalnızca bu uyarı gizlenir.
+warnings.filterwarnings("ignore", message=r".*Diffie-Hellman.*")
 
 # 0.0.0.0: sunucu aynı ağdaki diğer bilgisayarlardan da bağlantı kabul eder.
 # (127.0.0.1 yazılırsa yalnızca bu bilgisayardan bağlanılabilir.)

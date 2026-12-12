@@ -24,6 +24,7 @@ import json
 import os
 import socket
 import threading
+import warnings
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
@@ -44,6 +45,10 @@ from protokol import (
     mesaj_al, mesaj_gonder, guvenli_dosya_adi, benzersiz_yol,
     anahtar_gonder, anahtar_al,
 )
+
+# cryptography, Diffie-Hellman'ı "eski yöntem" diye işaretleyip her kullanımda uyarı verir.
+# Proje dokümanı DH'yi istediği için kullanıyoruz; konsolu kirletmesin diye yalnızca bu uyarı gizlenir.
+warnings.filterwarnings("ignore", message=r".*Diffie-Hellman.*")
 
 VARSAYILAN_PORT = 65432
 GELEN_KLASOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gelen_dosyalar")
