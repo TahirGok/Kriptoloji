@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import queue
 import socket
 import threading
 import warnings
@@ -40,6 +41,74 @@ clients_lock = threading.Lock()
 
 # El sıkışmasını tamamlamış istemciler: {conn: aes_key}. Güvensiz modda değer None'dır.
 anahtarlar = {}
+
+# El sıkışmasını tamamlamış istemcilerin gönderim kuyrukları: {conn: Gonderici}
+gondericiler = {}
+
+# Bir istemci için kuyrukta bekleyebilecek en çok veri. Alıcı bunun üstünde geride kalırsa kopartılır.
+MAX_BEKLEYEN = 64 * 1024 * 1024
+
+
+class Gonderici:
+    """Bir istemciye giden çerçeveler için o istemciye ait kuyruk ve ayrı bir yazıcı thread'i.
+
+    Sunucu mesajı iletirken doğrudan sokete yazsaydı, çok yavaş okuyan bir alıcı yüzünden
+    sendall() takılır ve diğer bütün istemcilerin mesajları da beklerdi. Burada ekle() hiç
+    beklemez: çerçeveyi kuyruğa koyar, asıl yazmayı bu istemciye ait thread yapar.
+    """
+    def __init__(self, conn, etiket):
+        self.conn = conn
+        self.etiket = etiket
+        self._kuyruk = queue.Queue()
+        self._bekleyen = 0           # kuyrukta bekleyen toplam bayt
+        self._kilit = threading.Lock()
+        self._acik = True
+        threading.Thread(target=self._yaz, daemon=True).start()
+
+    def ekle(self, tip, paket):
+        """Çerçeveyi kuyruğa koyar (beklemez). Alıcı sınırı aşacak kadar geride kalırsa bağlantısı kesilir."""
+        boyut = len(paket) + 5       # 4 bayt uzunluk + 1 bayt tür + veri
+        with self._kilit:
+            if not self._acik:
+                return False
+            asiri = self._bekleyen + boyut > MAX_BEKLEYEN
+            if not asiri:
+                self._bekleyen += boyut
+        if asiri:
+            print(f"[SUNUCU] {self.etiket} çok yavaş okuyor (kuyruktaki veri {MAX_BEKLEYEN // 1024 // 1024} MB'ı "
+                  f"aştı), diğer istemciler beklemesin diye bağlantısı kesildi.")
+            self._baglantiyi_kes()
+            return False
+        self._kuyruk.put((tip, paket, boyut))
+        return True
+
+    def _yaz(self):
+        while True:
+            oge = self._kuyruk.get()
+            if oge is None:
+                return
+            tip, paket, boyut = oge
+            try:
+                mesaj_gonder(self.conn, tip, paket)
+            except OSError:
+                self._baglantiyi_kes()
+                return
+            finally:
+                with self._kilit:
+                    self._bekleyen -= boyut
+
+    def _baglantiyi_kes(self):
+        """Soketi kapatır: bu istemcinin okuma thread'i hata alıp temizliğini kendisi yapar."""
+        with self._kilit:
+            self._acik = False
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def kapat(self):
+        self._baglantiyi_kes()
+        self._kuyruk.put(None)
 
 # DH parametreleri pahalı olduğu için bir kez üretilip tüm bağlantılarda kullanılır
 _dh_parametreleri = None
@@ -194,33 +263,27 @@ def yonlendir(gonderen_conn, tip, duz_veri):
     """Düz (çözülmüş) veriyi, her alıcının KENDİ AES anahtarıyla yeniden şifreleyip iletir.
 
     Güvensiz moddaki alıcıya şifresiz gider. Henüz el sıkışması süren bir istemciye mesaj
-    gönderilmez, aksi halde el sıkışma baytlarıyla karışırdı. clients_lock tutulduğu için aynı
-    soketa aynı anda iki thread yazamaz, çerçeveler iç içe geçmez.
+    gönderilmez, aksi halde el sıkışma baytlarıyla karışırdı. Çerçeveler her alıcının kendi
+    kuyruğuna konur (beklemeden), sokete yazma işini o alıcının yazıcı thread'i yapar.
     """
     with clients_lock:
         for conn, alici_anahtari in list(anahtarlar.items()):
             if conn is gonderen_conn:
                 continue
-            try:
-                mesaj_gonder(conn, tip, paketle(alici_anahtari, duz_veri))
-            except OSError:
-                pass
+            gondericiler[conn].ekle(tip, paketle(alici_anahtari, duz_veri))
 
 
 def gondericiye_bildir(conn, metin):
     """Yalnızca tek bir istemciye sunucudan bilgi mesajı gönderir."""
     with clients_lock:
-        if conn not in anahtarlar:
-            return
-        try:
-            mesaj_gonder(conn, TIP_METIN, paketle(anahtarlar[conn], metin.encode('utf-8')))
-        except OSError:
-            pass
+        if conn in anahtarlar:
+            gondericiler[conn].ekle(TIP_METIN, paketle(anahtarlar[conn], metin.encode('utf-8')))
 
 
 def dosya_yonlendir(gonderen_conn, gonderen_etiketi, ad, icerik, ozet):
     """Alınıp doğrulanan dosyayı her alıcının kendi anahtarıyla yeniden şifreleyip parça parça iletir.
-    Kaç istemciye iletildiğini döner. Tüm dosya boyunca kilit tutulur, böylece iki dosya iç içe geçmez."""
+    Kaç istemciye iletildiğini döner. Bir dosyanın bütün çerçeveleri kilit altında, kesintisiz kuyruğa
+    konur, böylece aynı alıcıya giden iki dosya iç içe geçmez."""
     baslik = json.dumps({"ad": ad, "boyut": len(icerik), "gonderen": gonderen_etiketi},
                         ensure_ascii=False).encode('utf-8')
     iletilen = 0
@@ -228,14 +291,15 @@ def dosya_yonlendir(gonderen_conn, gonderen_etiketi, ad, icerik, ozet):
         for conn, alici_anahtari in list(anahtarlar.items()):
             if conn is gonderen_conn:
                 continue
-            try:
-                mesaj_gonder(conn, TIP_DOSYA_BASLA, paketle(alici_anahtari, baslik))
-                for i in range(0, len(icerik), DOSYA_PARCA_BOYUTU):
-                    mesaj_gonder(conn, TIP_DOSYA_PARCA, paketle(alici_anahtari, icerik[i:i + DOSYA_PARCA_BOYUTU]))
-                mesaj_gonder(conn, TIP_DOSYA_BITIR, paketle(alici_anahtari, ozet))
+            g = gondericiler[conn]
+            tamam = g.ekle(TIP_DOSYA_BASLA, paketle(alici_anahtari, baslik))
+            for i in range(0, len(icerik), DOSYA_PARCA_BOYUTU):
+                if not tamam:
+                    break
+                tamam = g.ekle(TIP_DOSYA_PARCA, paketle(alici_anahtari, icerik[i:i + DOSYA_PARCA_BOYUTU]))
+            tamam = tamam and g.ekle(TIP_DOSYA_BITIR, paketle(alici_anahtari, ozet))
+            if tamam:
                 iletilen += 1
-            except OSError:
-                pass
     return iletilen
 
 
@@ -273,6 +337,7 @@ def istemci_yonet(conn, addr, no):
             return
         with clients_lock:
             anahtarlar[conn] = aes_anahtari
+            gondericiler[conn] = Gonderici(conn, etiket)
         gizlilik = "şifresiz" if aes_anahtari is None else "şifreli"
 
         aktarim = None   # devam eden dosya alımı
@@ -358,6 +423,9 @@ def istemci_yonet(conn, addr, no):
         with clients_lock:
             clients.pop(conn, None)
             anahtarlar.pop(conn, None)
+            gonderici = gondericiler.pop(conn, None)
+        if gonderici is not None:
+            gonderici.kapat()
         conn.close()
         print(f"İstemci {no} ayrıldı.")
 
