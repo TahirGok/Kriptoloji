@@ -5,6 +5,7 @@ import queue
 import socket
 import threading
 import warnings
+from datetime import datetime
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import hashes
@@ -29,6 +30,26 @@ from sifreleme import aes_sifrele, aes_coz
 # cryptography, Diffie-Hellman'ı "eski yöntem" diye işaretleyip her kullanımda uyarı verir.
 # Proje dokümanı DH'yi istediği için kullanıyoruz; konsolu kirletmesin diye yalnızca bu uyarı gizlenir.
 warnings.filterwarnings("ignore", message=r".*Diffie-Hellman.*")
+
+GUNLUK_DOSYASI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sunucu_gunlugu.txt")
+_gunluk_kilit = threading.Lock()
+
+
+def gunluk(metin=""):
+    """Konsola eskisi gibi yazar, aynı satırı zaman damgasıyla sunucu_gunlugu.txt dosyasına da ekler.
+
+    Zaman damgası, Wireshark kaydındaki paketlerle ve rapordaki olaylarla eşleştirme içindir.
+    Dosyaya yazılamasa bile sunucu çalışmaya devam eder.
+    """
+    print(metin, flush=True)
+    damga = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    try:
+        with _gunluk_kilit, open(GUNLUK_DOSYASI, "a", encoding="utf-8") as f:
+            for satir in str(metin).strip("\n").split("\n"):
+                f.write(f"[{damga}] {satir}\n")
+    except OSError:
+        pass
+
 
 # 0.0.0.0: sunucu aynı ağdaki diğer bilgisayarlardan da bağlantı kabul eder.
 # (127.0.0.1 yazılırsa yalnızca bu bilgisayardan bağlanılabilir.)
@@ -75,7 +96,7 @@ class Gonderici:
             if not asiri:
                 self._bekleyen += boyut
         if asiri:
-            print(f"[SUNUCU] {self.etiket} çok yavaş okuyor (kuyruktaki veri {MAX_BEKLEYEN // 1024 // 1024} MB'ı "
+            gunluk(f"[SUNUCU] {self.etiket} çok yavaş okuyor (kuyruktaki veri {MAX_BEKLEYEN // 1024 // 1024} MB'ı "
                   f"aştı), diğer istemciler beklemesin diye bağlantısı kesildi.")
             self._baglantiyi_kes()
             return False
@@ -120,7 +141,7 @@ def dh_parametrelerini_al():
     global _dh_parametreleri
     with _dh_lock:
         if _dh_parametreleri is None:
-            print("[SUNUCU] DH-2048 parametreleri üretiliyor (Bu işlem birkaç saniye sürebilir)...")
+            gunluk("[SUNUCU] DH-2048 parametreleri üretiliyor (Bu işlem birkaç saniye sürebilir)...")
             _dh_parametreleri = dh.generate_parameters(generator=2, key_size=2048)
         return _dh_parametreleri
 
@@ -246,7 +267,7 @@ EL_SIKISMALAR = {
 if mlkem is not None:
     EL_SIKISMALAR[b'4'] = ("Kyber (ML-KEM-768)", server_kyber_handshake)
 else:
-    print("[SUNUCU] Uyarı: kurulu cryptography sürümü ML-KEM desteklemiyor, Kyber devre dışı. "
+    gunluk("[SUNUCU] Uyarı: kurulu cryptography sürümü ML-KEM desteklemiyor, Kyber devre dışı. "
           "Çözüm: pip install -r requirements.txt")
 
 
@@ -316,7 +337,7 @@ class DosyaAlimi:
 
 def istemci_yonet(conn, addr, no):
     """Her istemci için ayrı thread'de çalışır."""
-    print(f"Bağlantı sağlandı: İstemci {no} {addr}")
+    gunluk(f"Bağlantı sağlandı: İstemci {no} {addr}")
     etiket = f"İstemci {no}"
     try:
         # --- Seçim: istemci ilk olarak 1 bayt gönderir ('0' = güvensiz mod, '1'..'4' = algoritma) ---
@@ -324,16 +345,16 @@ def istemci_yonet(conn, addr, no):
         if secim == SECIM_GUVENSIZ:
             conn.sendall(ONAY_TAMAM)
             aes_anahtari = None
-            print(f"[SUNUCU] {etiket} GÜVENSİZ modda bağlandı (şifreleme yok).")
+            gunluk(f"[SUNUCU] {etiket} GÜVENSİZ modda bağlandı (şifreleme yok).")
         elif secim in EL_SIKISMALAR:
             algo_adi, el_sikisma = EL_SIKISMALAR[secim]
             conn.sendall(ONAY_TAMAM)
             # --- Seçilen algoritmayla el sıkışma ---
             aes_anahtari = el_sikisma(conn)
-            print(f"[SUNUCU] {etiket} ile {algo_adi} el sıkışması tamamlandı. Ortak AES (Hex): {aes_anahtari.hex()}")
+            gunluk(f"[SUNUCU] {etiket} ile {algo_adi} el sıkışması tamamlandı. Ortak AES (Hex): {aes_anahtari.hex()}")
         else:
             conn.sendall(ONAY_RED)
-            print(f"[SUNUCU] {etiket} desteklenmeyen seçim gönderdi: {secim!r}, bağlantı kapatılıyor.")
+            gunluk(f"[SUNUCU] {etiket} desteklenmeyen seçim gönderdi: {secim!r}, bağlantı kapatılıyor.")
             return
         with clients_lock:
             anahtarlar[conn] = aes_anahtari
@@ -344,7 +365,7 @@ def istemci_yonet(conn, addr, no):
 
         def reddet(alim, neden):
             alim.red_nedeni = neden
-            print(f"[SUNUCU] {etiket}: '{alim.ad}' reddedildi: {neden}")
+            gunluk(f"[SUNUCU] {etiket}: '{alim.ad}' reddedildi: {neden}")
             gondericiye_bildir(conn, f"[SUNUCU] '{alim.ad}' reddedildi: {neden}")
 
         while True:
@@ -355,16 +376,16 @@ def istemci_yonet(conn, addr, no):
             try:
                 veri = paketten_cikar(aes_anahtari, paket)
             except ValueError:
-                print(f"[SUNUCU] {etiket}: paket çözülemedi (bozuk veri ya da yanlış anahtar), atlandı.")
+                gunluk(f"[SUNUCU] {etiket}: paket çözülemedi (bozuk veri ya da yanlış anahtar), atlandı.")
                 continue
 
             if tip == TIP_METIN:
                 try:
                     mesaj = veri.decode('utf-8')
                 except UnicodeDecodeError:
-                    print(f"[SUNUCU] {etiket}: metin çözülemedi, atlandı.")
+                    gunluk(f"[SUNUCU] {etiket}: metin çözülemedi, atlandı.")
                     continue
-                print(f"{etiket} -> diğerlerine: {mesaj}  (gelen {gizlilik} paket: {len(paket)} bayt)")
+                gunluk(f"{etiket} -> diğerlerine: {mesaj}  (gelen {gizlilik} paket: {len(paket)} bayt)")
                 yonlendir(conn, TIP_METIN, f"[{etiket}] {mesaj}".encode('utf-8'))
 
             elif tip == TIP_DOSYA_BASLA:
@@ -378,7 +399,7 @@ def istemci_yonet(conn, addr, no):
                 if not 0 < aktarim.boyut <= MAX_DOSYA:
                     reddet(aktarim, f"boyut geçersiz ya da sınırı aşıyor (en çok {MAX_DOSYA // 1024 // 1024} MB)")
                 else:
-                    print(f"[SUNUCU] {etiket} dosya gönderiyor: {aktarim.ad} ({aktarim.boyut / 1024:.1f} KB)")
+                    gunluk(f"[SUNUCU] {etiket} dosya gönderiyor: {aktarim.ad} ({aktarim.boyut / 1024:.1f} KB)")
 
             elif tip == TIP_DOSYA_PARCA:
                 if aktarim is None or aktarim.red_nedeni:
@@ -406,7 +427,7 @@ def istemci_yonet(conn, addr, no):
                 yol = benzersiz_yol(DOSYA_KLASORU, f"istemci{no}_{bitti.ad}")
                 with open(yol, "wb") as f:
                     f.write(icerik)
-                print(f"[SUNUCU] {etiket}: {bitti.ad} alındı ({len(icerik) / 1024:.1f} KB), SHA-256 doğrulandı, "
+                gunluk(f"[SUNUCU] {etiket}: {bitti.ad} alındı ({len(icerik) / 1024:.1f} KB), SHA-256 doğrulandı, "
                       f"kaydedildi: {yol}")
                 iletilen = dosya_yonlendir(conn, etiket, bitti.ad, icerik, veri)
                 sonuc = (f"{iletilen} istemciye iletildi" if iletilen
@@ -414,11 +435,11 @@ def istemci_yonet(conn, addr, no):
                 gondericiye_bildir(conn, f"[SUNUCU] '{bitti.ad}' alındı, doğrulandı, {sonuc}.")
 
             else:
-                print(f"[SUNUCU] {etiket} bilinmeyen mesaj türü gönderdi: {tip!r}")
+                gunluk(f"[SUNUCU] {etiket} bilinmeyen mesaj türü gönderdi: {tip!r}")
     except ConnectionError:
         pass
     except Exception as e:
-        print(f"[SUNUCU] {etiket} ile hata: {e}")
+        gunluk(f"[SUNUCU] {etiket} ile hata: {e}")
     finally:
         with clients_lock:
             clients.pop(conn, None)
@@ -427,7 +448,7 @@ def istemci_yonet(conn, addr, no):
         if gonderici is not None:
             gonderici.kapat()
         conn.close()
-        print(f"İstemci {no} ayrıldı.")
+        gunluk(f"İstemci {no} ayrıldı.")
 
 
 def yerel_ip():
@@ -444,11 +465,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((HOST, PORT))
     s.listen()
-    print(f"Sunucu {HOST}:{PORT} adresinde dinleniyor...")
+    gunluk(f"Sunucu {HOST}:{PORT} adresinde dinleniyor...")
     ip = yerel_ip()
     if ip:
-        print(f"Aynı ağdaki diğer bilgisayarlar istemcide şu adresi girmeli: {ip}")
-    print(f"Alınan PDF'ler şu klasöre kaydedilir: {DOSYA_KLASORU}")
+        gunluk(f"Aynı ağdaki diğer bilgisayarlar istemcide şu adresi girmeli: {ip}")
+    gunluk(f"Alınan PDF'ler şu klasöre kaydedilir: {DOSYA_KLASORU}")
     # DH parametreleri sunucu açılırken arka planda hazırlanır, ilk DH istemcisi uzun beklemesin
     threading.Thread(target=dh_parametrelerini_al, daemon=True).start()
 
@@ -462,4 +483,4 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 target=istemci_yonet, args=(conn, addr, no), daemon=True
             ).start()
     except KeyboardInterrupt:
-        print("\nSunucu kapatılıyor...")
+        gunluk("\nSunucu kapatılıyor...")
