@@ -1,8 +1,8 @@
 ﻿Yöntem;Ölçüm sayısı;Anahtar üretimi ort (ms);Anahtar üretimi ss (ms);Anahtar değişimi ort (ms);Anahtar değişimi ss (ms);Sunucu->İstemci (B);İstemci->Sunucu (B);Toplam paket (B);El sıkışma soket ort (ms);El sıkışma soket ss (ms)
-RSA-2048;10;25.3013;11.0348;0.6899;0.0172;455;260;715;34.8829;13.0868
-Diffie-Hellman 2048;10;3.1708;0.2952;368.5126;8.1678;804;806;1610;371.1507;3.3801
-ECC (ECDH P-256);10;0.0576;0.0088;0.1454;0.0070;182;182;364;0.5167;0.0889
-Kyber (ML-KEM-768);10;0.1013;0.0069;0.0745;0.0035;1188;1092;2280;0.4190;0.0449
+RSA-2048;10;35.0443;24.5058;0.8219;0.1142;455;260;715;42.4995;40.2802
+Diffie-Hellman 2048;10;3.2630;0.1853;370.8507;4.0604;805;805;1610;371.8093;3.1165
+ECC (ECDH P-256);10;0.0675;0.0167;0.1505;0.0118;182;182;364;0.7508;0.3267
+Kyber (ML-KEM-768);10;0.2096;0.0636;0.1322;0.0359;1188;1092;2280;1.0252;0.2701
 
-DH-2048 parametre üretimi (bir kerelik, ms);3163.4
-Ortam;Python 3.10.12, cryptography 50.0.2, Linux 6.8.0-149-generic
+DH-2048 parametre üretimi (bir kerelik, ms);17299.1
+Ortam;Python 3.14.0, cryptography 50.0.2, Windows 11

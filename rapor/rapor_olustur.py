@@ -447,8 +447,13 @@ def bolum4(h, yontemler, ek):
         yorumlar.append(
             f"<b>En hızlı yöntemler Kyber ve ECC'dir.</b> Uçtan uca el sıkışma Kyber'de "
             f"{f(deger('Kyber', 'El sıkışma soket ort (ms)'))} ms, ECC'de "
-            f"{f(deger('ECC', 'El sıkışma soket ort (ms)'))} ms sürmüştür. Kyber'in kuantum "
-            "sonrası bir yöntem olmasına rağmen en az ECDH kadar hızlı olması dikkat çekicidir.")
+            f"{f(deger('ECC', 'El sıkışma soket ort (ms)'))} ms sürmüştür. "
+            + ("Kyber'in kuantum sonrası bir yöntem olmasına rağmen en az ECDH kadar hızlı "
+               "olması dikkat çekicidir."
+               if deger('Kyber', 'El sıkışma soket ort (ms)') <= deger('ECC', 'El sıkışma soket ort (ms)')
+               else f"Kyber ECDH'den yaklaşık {f(deger('Kyber', 'El sıkışma soket ort (ms)') / deger('ECC', 'El sıkışma soket ort (ms)'), 1)} "
+                    "kat yavaş kalsa da ikisi de milisaniye düzeyindedir; RSA ve DH'nin onlarca ve "
+                    "yüzlerce milisaniyelik sürelerinin yanında bu fark pratikte önemsizdir."))
     if "Kyber" in s and "ECC" in s:
         oran = deger("Kyber", "Toplam paket (B)") / deger("ECC", "Toplam paket (B)")
         yorumlar.append(
@@ -475,7 +480,7 @@ def bolum4(h, yontemler, ek):
     yorumlar.append(
         "<b>Sonuç olarak</b> hız ve boyut birlikte düşünüldüğünde günümüz için en dengeli yöntem "
         "ECDH'dir; kuantum bilgisayar tehdidine karşı hazırlık gerekiyorsa Kyber, biraz daha "
-        "büyük paketler karşılığında aynı hızı sunmaktadır. Gerçek sistemlerde (ör. TLS 1.3) bu "
+        "büyük paketler karşılığında ECDH'ye çok yakın bir hız sunmaktadır. Gerçek sistemlerde (ör. TLS 1.3) bu "
         "yüzden ikisini birlikte kullanan karma (hibrit) el sıkışmalar tercih edilmeye başlanmıştır.")
     h += maddeler(yorumlar)
 
